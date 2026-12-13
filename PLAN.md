@@ -332,3 +332,16 @@ and `cargo run -p muktosur-app --features gui --bin spike_gtk_columns`.
 - Broadening (Debian 13 / Ubuntu 22.04 / Debian 12 builds) and a
   Flatpak remain future work; the .deb targets Ubuntu 24.04 /
   Mint 22.x as decided.
+
+### Post-0.1.0 polish (2026-12-14)
+
+- App icon: vinyl-record design (SVG master in
+  `packaging/icons/muktosur.svg`, supersampled PNGs 48–512) replacing
+  the placeholder play-button glyph; package rebuilt + reinstalled.
+- UI refresh (still plain GTK, no libadwaita): `GtkHeaderBar` with
+  centered symbolic transport (accent suggested-action play/pause),
+  search + settings on the right; now-playing strip (cover art,
+  title/artist labels, seek, time, volume, export); CSS layer
+  (teal accent, rounded controls/sliders/tabs, muted status bar).
+  Verified by live screenshot + MPRIS playback on the installed
+  binary. 41 tests, clippy clean.

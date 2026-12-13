@@ -26,6 +26,23 @@ use crate::config::{Config, PlaylistData};
 use crate::mpris::MprisHandle;
 use crate::track_object::{format_time, TrackData, TrackObject};
 
+const CSS: &str = r#"
+@define-color accent #14b8a6;
+headerbar { border-bottom: 1px solid alpha(currentColor, 0.12); }
+button { border-radius: 10px; padding: 6px 12px; }
+button.suggested-action { background: @accent; color: #ffffff; border-radius: 12px; padding: 7px 16px; }
+button.suggested-action:hover { background: shade(@accent, 0.9); }
+entry, searchentry { border-radius: 10px; }
+.nowplaying-title { font-weight: 700; font-size: 1.05em; }
+.nowplaying-artist { opacity: 0.65; font-size: 0.92em; }
+.nowplaying-cover { border-radius: 10px; }
+.statusbar { opacity: 0.75; font-size: 0.85em; }
+scale trough { border-radius: 999px; min-height: 5px; }
+scale slider { min-width: 15px; min-height: 15px; border-radius: 999px; }
+notebook > header tab { border-radius: 8px 8px 0 0; padding: 6px 12px; margin: 2px 2px 0 2px; }
+notebook > header tab:checked { background: alpha(currentColor, 0.08); }
+"#;
+
 struct DualFactory {
     device: String,
     exclusive: bool,
@@ -121,6 +138,8 @@ struct App {
     volume_adj: Adjustment,
     status_label: Label,
     time_label: Label,
+    np_title_label: Label,
+    np_artist_label: Label,
     search_query: Rc<RefCell<String>>,
     load_tx: std::sync::mpsc::Sender<LoadMsg>,
     load_rx: std::sync::mpsc::Receiver<LoadMsg>,
@@ -825,13 +844,13 @@ impl App {
             let cur_idx = player.current_index();
             let info = player.current_info();
 
-            let want_label = if matches!(state, PlayerState::Playing | PlayerState::Seeking) {
-                "Pause"
+            let want_icon = if matches!(state, PlayerState::Playing | PlayerState::Seeking) {
+                "media-playback-pause-symbolic"
             } else {
-                "Play"
+                "media-playback-start-symbolic"
             };
-            if self.play_btn.label().as_deref() != Some(want_label) {
-                self.play_btn.set_label(want_label);
+            if self.play_btn.icon_name().as_deref() != Some(want_icon) {
+                self.play_btn.set_icon_name(want_icon);
             }
 
             let track_obj = cur_idx.and_then(|i| self.current_track_object(i));
@@ -852,6 +871,24 @@ impl App {
                 format_time(pos_rel, rate),
                 format_time(dur_frames, rate)
             ));
+            let np_title = track_obj
+                .as_ref()
+                .map(|t| t.title())
+                .unwrap_or_else(|| "No track loaded".to_string());
+            if self.np_title_label.text() != np_title.as_str() {
+                self.np_title_label.set_text(&np_title);
+            }
+            let np_artist = match &track_obj {
+                Some(t) => [t.artist(), t.album()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" • "),
+                None => String::new(),
+            };
+            if self.np_artist_label.text() != np_artist.as_str() {
+                self.np_artist_label.set_text(&np_artist);
+            }
             self.status_label.set_text(&self.status_text(state, info));
             if let Some(m) = &self.mpris {
                 if matches!(
@@ -1302,6 +1339,16 @@ pub fn run() {
 }
 
 fn build(app: &Application) {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_string(CSS);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
     let config = Config::load();
 
     let window = ApplicationWindow::builder()
@@ -1311,58 +1358,89 @@ fn build(app: &Application) {
         .default_height(config.window_height)
         .build();
 
+    // Header bar: open/folder left, centered transport, search+settings right.
+    let header = gtk4::HeaderBar::new();
+    let open_btn = Button::with_label("Open…");
+    let folder_btn = Button::with_label("Folder…");
+    header.pack_start(&open_btn);
+    header.pack_start(&folder_btn);
+
+    let transport = GtkBox::new(Orientation::Horizontal, 6);
+    let prev_btn = Button::from_icon_name("media-skip-backward-symbolic");
+    let play_btn = Button::from_icon_name("media-playback-start-symbolic");
+    play_btn.add_css_class("suggested-action");
+    let stop_btn = Button::from_icon_name("media-playback-stop-symbolic");
+    let next_btn = Button::from_icon_name("media-skip-forward-symbolic");
+    prev_btn.set_tooltip_text(Some("Previous track"));
+    play_btn.set_tooltip_text(Some("Play / pause (Space)"));
+    stop_btn.set_tooltip_text(Some("Stop"));
+    next_btn.set_tooltip_text(Some("Next track"));
+    transport.append(&prev_btn);
+    transport.append(&play_btn);
+    transport.append(&stop_btn);
+    transport.append(&next_btn);
+    header.set_title_widget(Some(&transport));
+
+    let search_entry = SearchEntry::new();
+    search_entry.set_placeholder_text(Some("Filter playlist…"));
+    search_entry.set_size_request(190, -1);
+    let settings_btn = Button::with_label("Settings");
+    header.pack_end(&settings_btn);
+    header.pack_end(&search_entry);
+    window.set_titlebar(Some(&header));
+
     let vbox = GtkBox::new(Orientation::Vertical, 6);
     vbox.set_margin_top(6);
     vbox.set_margin_bottom(6);
-    vbox.set_margin_start(6);
-    vbox.set_margin_end(6);
+    vbox.set_margin_start(12);
+    vbox.set_margin_end(12);
 
-    // Toolbar row 1: transport + seek + time.
-    let toolbar = GtkBox::new(Orientation::Horizontal, 6);
-    let open_btn = Button::with_label("Open…");
-    let folder_btn = Button::with_label("Folder…");
-    let play_btn = Button::with_label("Play");
-    let stop_btn = Button::with_label("Stop");
-    let prev_btn = Button::with_label("Prev");
-    let next_btn = Button::with_label("Next");
+    // Now-playing strip: cover, title/artist + seek, time, volume, export.
+    let strip = GtkBox::new(Orientation::Horizontal, 12);
+    let cover_pic = gtk4::Picture::new();
+    cover_pic.set_size_request(56, 56);
+    cover_pic.set_can_shrink(true);
+    cover_pic.set_content_fit(gtk4::ContentFit::Contain);
+    cover_pic.add_css_class("nowplaying-cover");
+
+    let np_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let np_title_label = Label::new(Some("No track loaded"));
+    np_title_label.set_xalign(0.0);
+    np_title_label.add_css_class("nowplaying-title");
+    np_title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let np_artist_label = Label::new(None);
+    np_artist_label.set_xalign(0.0);
+    np_artist_label.add_css_class("nowplaying-artist");
+    np_artist_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    np_vbox.append(&np_title_label);
+    np_vbox.append(&np_artist_label);
+
     let seek_adj = Adjustment::new(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     let seek_scale = Scale::new(Orientation::Horizontal, Some(&seek_adj));
     seek_scale.set_hexpand(true);
     seek_scale.set_draw_value(false);
-    let time_label = Label::new(Some("0:00 / 0:00"));
-    toolbar.append(&open_btn);
-    toolbar.append(&folder_btn);
-    toolbar.append(&play_btn);
-    toolbar.append(&stop_btn);
-    toolbar.append(&prev_btn);
-    toolbar.append(&next_btn);
-    toolbar.append(&seek_scale);
-    toolbar.append(&time_label);
-    vbox.append(&toolbar);
 
-    // Toolbar row 2: volume + search + settings.
-    let toolbar2 = GtkBox::new(Orientation::Horizontal, 6);
+    let strip_mid = GtkBox::new(Orientation::Vertical, 4);
+    strip_mid.set_hexpand(true);
+    strip_mid.append(&np_vbox);
+    strip_mid.append(&seek_scale);
+
+    let time_label = Label::new(Some("0:00 / 0:00"));
     let vol_label = Label::new(Some("Volume"));
+    vol_label.add_css_class("nowplaying-artist");
     let volume_adj = Adjustment::new(config.volume_db, -40.0, 12.0, 0.5, 0.0, 0.0);
     let volume_scale = Scale::new(Orientation::Horizontal, Some(&volume_adj));
     volume_scale.set_draw_value(false);
-    volume_scale.set_size_request(160, -1);
-    let search_entry = SearchEntry::new();
-    search_entry.set_placeholder_text(Some("Filter playlist…"));
-    search_entry.set_hexpand(true);
-    let settings_btn = Button::with_label("Settings");
+    volume_scale.set_size_request(140, -1);
     let export_btn = Button::with_label("Export m3u8…");
-    let cover_pic = gtk4::Picture::new();
-    cover_pic.set_size_request(48, 48);
-    cover_pic.set_can_shrink(true);
-    cover_pic.set_content_fit(gtk4::ContentFit::Contain);
-    toolbar2.append(&vol_label);
-    toolbar2.append(&volume_scale);
-    toolbar2.append(&cover_pic);
-    toolbar2.append(&search_entry);
-    toolbar2.append(&export_btn);
-    toolbar2.append(&settings_btn);
-    vbox.append(&toolbar2);
+
+    strip.append(&cover_pic);
+    strip.append(&strip_mid);
+    strip.append(&time_label);
+    strip.append(&vol_label);
+    strip.append(&volume_scale);
+    strip.append(&export_btn);
+    vbox.append(&strip);
 
     let notebook = Notebook::new();
     notebook.set_hexpand(true);
@@ -1371,6 +1449,7 @@ fn build(app: &Application) {
 
     let status_label = Label::new(Some("Stopped • no track loaded"));
     status_label.set_xalign(0.0);
+    status_label.add_css_class("statusbar");
     vbox.append(&status_label);
 
     window.set_child(Some(&vbox));
@@ -1393,6 +1472,8 @@ fn build(app: &Application) {
         volume_adj: volume_adj.clone(),
         status_label: status_label.clone(),
         time_label: time_label.clone(),
+        np_title_label: np_title_label.clone(),
+        np_artist_label: np_artist_label.clone(),
         search_query: search_query.clone(),
         load_tx,
         load_rx,
