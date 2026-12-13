@@ -1,0 +1,62 @@
+[package]
+name = "muktosur-app"
+description = "GTK4 interface for Muktosur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "muktosur"
+path = "src/main.rs"
+
+[features]
+# GTK4 GUI; needs libgtk-4-dev (sudo apt install libgtk-4-dev).
+# v4_14 matches Mint 22.3 / Ubuntu 24.04. Broadening to 22.04/Debian 12
+# later means dropping this to v4_6 and using FileChooserNative.
+gui = ["dep:gtk4"]
+
+[dependencies]
+muktosur-core = { path = "../core" }
+muktosur-audio = { path = "../audio", features = ["alsa", "pulse", "opus", "wavpack"] }
+gtk4 = { version = "0.10", features = ["v4_14"], optional = true }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+directories = "6"
+tokio = { version = "1", features = ["rt", "macros", "sync"] }
+mpris-server = "0.11"
+
+[package.metadata.deb]
+name = "muktosur"
+maintainer = "Muktosur Maintainers <muktosur@localhost>"
+copyright = "2026, Muktosur Maintainers"
+license-file = ["../../LICENSE", "0"]
+revision = "1"
+section = "sound"
+priority = "optional"
+depends = [
+    "libc6 (>= 2.39)",
+    "libgcc-s1",
+    "libgtk-4-1 (>= 4.14)",
+    "libglib2.0-0t64",
+    "libasound2t64",
+    "libpulse0",
+]
+changelog = "packaging/changelog.Debian"
+assets = [
+    ["target/release/muktosur", "/usr/bin/", "755"],
+    ["packaging/muktosur.desktop", "/usr/share/applications/io.github.muktosur.Muktosur.desktop", "644"],
+    ["packaging/icons/muktosur.svg", "/usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["packaging/icons/hicolor/48x48/apps/muktosur.png", "/usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["packaging/icons/hicolor/128x128/apps/muktosur.png", "/usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["packaging/icons/hicolor/256x256/apps/muktosur.png", "/usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["packaging/icons/hicolor/512x512/apps/muktosur.png", "/usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["packaging/io.github.muktosur.Muktosur.metainfo.xml", "/usr/share/metainfo/", "644"],
+]
+extended-description = """\
+Minimal, playlist-first music player for Linux in the spirit of
+DeaDBeeF. Pure-Rust decoding (Symphonia) with direct ALSA hardware
+output for a bit-perfect signal path, exclusive-mode device
+reservation, shared-mode PulseAudio fallback, gapless playback,
+CUE/M3U8 playlists, ReplayGain, parametric EQ and crossfeed.
+"""

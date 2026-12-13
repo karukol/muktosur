@@ -1,0 +1,42 @@
+[package]
+name = "muktosur-audio"
+description = "Decoding and playback engine for Muktosur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# ALSA hardware output spike; needs libasound2-dev (sudo apt install libasound2-dev)
+alsa = ["dep:alsa", "dep:zbus"]
+# PulseAudio/PipeWire-pulse shared-mode backend; needs libpulse-dev
+pulse = ["dep:libpulse-binding"]
+# Opus (Ogg) via the sister symphonia-opus pure-Rust decoder
+opus = ["dep:symphonia-opus"]
+# WavPack via the sister symphonia-codec-wavpack decoder
+wavpack = ["dep:symphonia-codec-wavpack"]
+
+[dependencies]
+muktosur-core = { path = "../core" }
+# Explicit feature list: Symphonia defaults exclude MP3/AAC/ALAC/MP4.
+symphonia = { version = "0.6", default-features = false, features = [
+    "flac",
+    "mp3",
+    "vorbis",
+    "aac",
+    "alac",
+    "isomp4",
+    "wav",
+    "pcm",
+    "ogg",
+    "aiff",
+] }
+rtrb = "0.3"
+crossbeam-channel = "0.5"
+rubato = "5"
+audioadapter-buffers = "5"
+zbus = { version = "6", optional = true }
+libpulse-binding = { version = "2", optional = true }
+symphonia-opus = { version = "0.1", optional = true }
+symphonia-codec-wavpack = { version = "0.1", optional = true }
+alsa = { version = "0.10", optional = true }

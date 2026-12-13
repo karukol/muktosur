@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Muktosur
+GenericName=Music Player
+Comment=Minimal bit-perfect music player for Linux
+Exec=muktosur %U
+Icon=muktosur
+Terminal=false
+StartupNotify=true
+Categories=AudioVideo;Player;Audio;
+Keywords=music;player;audio;flac;mp3;opus;
+MimeType=audio/flac;audio/x-flac;audio/mpeg;audio/ogg;audio/opus;audio/wav;audio/x-wav;audio/mp4;audio/aac;audio/x-wavpack;application/x-cue;audio/x-m3u8;

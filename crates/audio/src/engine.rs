@@ -1,0 +1,2423 @@
+//! Playback engine.
+//!
+//! Two layers:
+//! - [`play_stream`]: the original Phase 1 slice (decode → ring → output
+//!   to completion), used by the `play_file` CLI.
+//! - [`Player`]: the transport engine per PLAN.md §2.1 — a controller
+//!   thread owning the state machine, a decode thread owning the decoder
+//!   and ring producer, and an output thread owning the consumer. Seek /
+//!   load / stop use the epoch flush handshake: the controller bumps the
+//!   epoch, the output thread drains stale samples and acks, and only
+//!   then does the decode thread seek and resume producing. Pause halts
+//!   production and consumption without discarding buffered audio.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use muktosur_core::StreamInfo;
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::decode::{Result, SymphoniaDecoder};
+use crate::output::{Output, OutputFactory};
+use muktosur_core::dsp::{
+    apply_gain_dither, db_to_gain, quantize_f64, replaygain_linear, Crossfeed, CrossfeedConfig,
+    EqBand, ParametricEq, ReplayGainMode,
+};
+
+/// Samples of ring capacity (~1.4 s of stereo at 48 kHz).
+const RING_CAPACITY: usize = 1 << 17;
+/// Frames decoded/written per chunk.
+const CHUNK_FRAMES: usize = 8192;
+
+/// One queue entry: a file, optionally bounded to a frame range
+/// (CUE sheet tracks seek to `start` on load and end at `end`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueItem {
+    pub path: PathBuf,
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+}
+
+impl From<PathBuf> for QueueItem {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            path,
+            start: None,
+            end: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PlayStats {
+    pub info: StreamInfo,
+    pub frames_played: u64,
+}
+
+/// Play `decoder` to completion through `output` on separate threads.
+pub fn play_stream(decoder: SymphoniaDecoder, output: &mut dyn Output) -> Result<PlayStats> {
+    let info = decoder.stream_info();
+    let channels = info.channels.max(1) as usize;
+    let (mut producer, mut consumer) = RingBuffer::new(RING_CAPACITY);
+    let decode_done = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&decode_done);
+
+    let decode_handle = std::thread::spawn(move || -> Result<()> {
+        let mut decoder = decoder;
+        let mut buf = vec![0i32; CHUNK_FRAMES * channels];
+        let result = loop {
+            match decoder.next_chunk(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    for &sample in &buf[..n] {
+                        while producer.push(sample).is_err() {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        done_flag.store(true, Ordering::Release);
+        result
+    });
+
+    let mut buf = vec![0i32; CHUNK_FRAMES * channels];
+    loop {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match consumer.pop() {
+                Ok(sample) => {
+                    buf[filled] = sample;
+                    filled += 1;
+                }
+                Err(_) => {
+                    if decode_done.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+        if filled > 0 {
+            output.write_interleaved_i32(&buf[..filled])?;
+        }
+        if filled == 0 && decode_done.load(Ordering::Acquire) && consumer.pop().is_err() {
+            break;
+        }
+    }
+
+    match decode_handle.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("decode thread panicked".into()),
+    }
+
+    Ok(PlayStats {
+        info,
+        frames_played: output.frames_written(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Player: controller + decode + output threads
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerState {
+    Stopped,
+    Playing,
+    Paused,
+    Seeking,
+    Ended,
+}
+
+impl PlayerState {
+    fn to_u8(self) -> u8 {
+        match self {
+            PlayerState::Stopped => 0,
+            PlayerState::Playing => 1,
+            PlayerState::Paused => 2,
+            PlayerState::Seeking => 3,
+            PlayerState::Ended => 4,
+        }
+    }
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => PlayerState::Playing,
+            2 => PlayerState::Paused,
+            3 => PlayerState::Seeking,
+            4 => PlayerState::Ended,
+            _ => PlayerState::Stopped,
+        }
+    }
+}
+
+struct Shared {
+    state: AtomicU8,
+    paused: AtomicBool,
+    position_frames: AtomicU64,
+    seek_target: AtomicU64,
+    epoch: AtomicU64,
+    acked_epoch: AtomicU64,
+    decode_eof: AtomicBool,
+    playback_finished: AtomicBool,
+    shutdown: AtomicBool,
+    error: Mutex<Option<String>>,
+    current_info: Mutex<Option<StreamInfo>>,
+    pending_info: Mutex<Option<StreamInfo>>,
+    boundaries: Mutex<VecDeque<(usize, u64, Option<u64>)>>,
+    current_index: AtomicU64,
+    volume_target_db_bits: AtomicU64,
+    rg_target_gain_bits: AtomicU64,
+    output_rate: AtomicU64,
+    output_bit_perfect: AtomicBool,
+    eq_config: Mutex<(Vec<EqBand>, Option<CrossfeedConfig>)>,
+    eq_generation: AtomicU64,
+    fades_enabled: bool,
+    fade_ms: u32,
+}
+
+impl Shared {
+    fn new(fades_enabled: bool, fade_ms: u32) -> Self {
+        Self {
+            state: AtomicU8::new(PlayerState::Stopped.to_u8()),
+            paused: AtomicBool::new(false),
+            position_frames: AtomicU64::new(0),
+            seek_target: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            acked_epoch: AtomicU64::new(0),
+            decode_eof: AtomicBool::new(false),
+            playback_finished: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            error: Mutex::new(None),
+            current_info: Mutex::new(None),
+            pending_info: Mutex::new(None),
+            boundaries: Mutex::new(VecDeque::new()),
+            current_index: AtomicU64::new(u64::MAX),
+            volume_target_db_bits: AtomicU64::new(0.0f64.to_bits()),
+            rg_target_gain_bits: AtomicU64::new(1.0f64.to_bits()),
+            output_rate: AtomicU64::new(0),
+            output_bit_perfect: AtomicBool::new(false),
+            eq_config: Mutex::new((Vec::new(), None)),
+            eq_generation: AtomicU64::new(0),
+            fades_enabled,
+            fade_ms,
+        }
+    }
+    fn bump_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    fn set_error(&self, msg: String) {
+        if let Ok(mut slot) = self.error.lock() {
+            *slot = Some(msg);
+        }
+    }
+    fn take_error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|mut slot| slot.take())
+    }
+    fn set_pending_info(&self, info: StreamInfo) {
+        if let Ok(mut slot) = self.pending_info.lock() {
+            *slot = Some(info);
+        }
+    }
+    fn take_pending_info(&self) -> Option<StreamInfo> {
+        self.pending_info
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+}
+
+enum PlayerCommand {
+    Play(PathBuf),
+    PlayQueue(Vec<QueueItem>),
+    PlayQueueAt(Vec<QueueItem>, usize),
+    LoadQueue(Vec<QueueItem>, usize),
+    Pause,
+    Resume,
+    Stop,
+    Seek(u64),
+    Next,
+    Prev,
+    Restart,
+    SetVolumeDb(f64),
+    SetReplayGain(ReplayGainMode, f64),
+    SetEq(Vec<EqBand>),
+    SetCrossfeed(Option<CrossfeedConfig>),
+    Shutdown,
+}
+
+enum DecodeCommand {
+    Load {
+        path: PathBuf,
+        epoch: u64,
+        start: Option<u64>,
+        end: Option<u64>,
+    },
+    /// Open the next queue track without an epoch bump: production
+    /// continues into the same ring (gapless when formats match).
+    LoadGapless {
+        path: PathBuf,
+        index: usize,
+        start: Option<u64>,
+        end: Option<u64>,
+    },
+    Seek {
+        frames: u64,
+        epoch: u64,
+    },
+    Stop {
+        epoch: u64,
+    },
+    SetPaused(bool),
+    Shutdown,
+}
+
+enum DecodeEvent {
+    Loaded(StreamInfo),
+    SeekDone,
+    Ended,
+    /// Playback crossed into queue track `index` at epoch-timeline
+    /// frame `absolute_frame`; `track_start` is the new track's file
+    /// start frame (CUE offset), used to rebase the reported position.
+    Boundary {
+        index: usize,
+        absolute_frame: u64,
+        track_start: Option<u64>,
+    },
+    Failed(String),
+}
+
+fn wait_ack(shared: &Shared, epoch: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.acked_epoch.load(Ordering::SeqCst) < epoch
+        && Instant::now() < deadline
+        && !shared.shutdown.load(Ordering::SeqCst)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+use audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Indexing, Resampler};
+
+/// Streaming sample-rate converter between the decoder and the ring,
+/// engaged only when the negotiated output rate differs from the
+/// source rate (ALSA nearest-rate fallback). The FFT resampler's
+/// startup delay is skipped at stream start and flushed at EOF by
+/// feeding silence until the expected output frame count is produced.
+struct ResamplerWrapper {
+    inner: Box<dyn Resampler<f64>>,
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    in_chunk: usize,
+    in_buf: Vec<f64>,
+    out_buf: Vec<f64>,
+    stage: Vec<i32>,
+    delay_skip: usize,
+    delay_total: usize,
+    real_in_frames: u64,
+    total_out_frames: u64,
+    emitted_frames: u64,
+}
+
+impl ResamplerWrapper {
+    fn new(in_rate: u32, out_rate: u32, channels: usize) -> Result<Self> {
+        let inner = Fft::<f64>::new(
+            in_rate as usize,
+            out_rate as usize,
+            1024,
+            channels,
+            FixedSync::Input,
+        )
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
+        let in_chunk = inner.input_frames_next();
+        let out_cap = inner.output_frames_max();
+        let delay = inner.output_delay();
+        Ok(Self {
+            inner: Box::new(inner),
+            in_rate,
+            out_rate,
+            channels,
+            in_chunk,
+            in_buf: vec![0.0; channels * in_chunk],
+            out_buf: vec![0.0; channels * out_cap],
+            stage: Vec::new(),
+            delay_skip: delay,
+            delay_total: delay,
+            real_in_frames: 0,
+            total_out_frames: 0,
+            emitted_frames: 0,
+        })
+    }
+
+    /// Convert staged i32 samples, appending converted i32 to `out`.
+    /// With `eof`, also flushes the resampler tail with silence.
+    fn process_stage(&mut self, eof: bool, out: &mut Vec<i32>) -> Result<()> {
+        let mut iterations = 0u32;
+        loop {
+            let stage_frames = self.stage.len() / self.channels;
+            if stage_frames < self.in_chunk && !eof {
+                break;
+            }
+            iterations += 1;
+            if iterations > 10_000 {
+                return Err("resampler flush did not converge".into());
+            }
+            let feed_frames = stage_frames.min(self.in_chunk);
+            for i in 0..self.in_chunk * self.channels {
+                self.in_buf[i] = if i < feed_frames * self.channels {
+                    self.stage[i] as f64 / 2147483648.0
+                } else {
+                    0.0
+                };
+            }
+            self.real_in_frames += feed_frames as u64;
+            let indexing = if feed_frames > 0 && feed_frames < self.in_chunk {
+                Indexing::new().partial_len(feed_frames)
+            } else {
+                Indexing::new()
+            };
+            let (consumed, produced) = {
+                let input_adapter =
+                    InterleavedSlice::new(&self.in_buf, self.channels, self.in_chunk).map_err(
+                        |e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() },
+                    )?;
+                let out_capacity = self.out_buf.len() / self.channels;
+                let mut output_adapter =
+                    InterleavedSlice::new_mut(&mut self.out_buf, self.channels, out_capacity)
+                        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                            e.to_string().into()
+                        })?;
+                self.inner
+                    .process_into_buffer(&input_adapter, &mut output_adapter, Some(&indexing))
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                        e.to_string().into()
+                    })?
+            };
+            let drain_samples = (consumed * self.channels).min(self.stage.len());
+            self.stage.drain(..drain_samples);
+            self.total_out_frames += produced as u64;
+            // During EOF flush, cap emitted frames at the expected total
+            // (the final zero-fed chunk otherwise overshoots by up to a
+            // whole chunk of trailing frames).
+            let cap: Option<u64> = if eof {
+                Some(
+                    (self.real_in_frames as f64 * self.out_rate as f64 / self.in_rate as f64).ceil()
+                        as u64,
+                )
+            } else {
+                None
+            };
+            for f in 0..produced {
+                if self.delay_skip > 0 {
+                    self.delay_skip -= 1;
+                    continue;
+                }
+                if let Some(cap) = cap {
+                    if self.emitted_frames >= cap {
+                        break;
+                    }
+                }
+                for c in 0..self.channels {
+                    let v = self.out_buf[f * self.channels + c];
+                    out.push((v.clamp(-1.0, 1.0) * 2147483648.0) as i32);
+                }
+                self.emitted_frames += 1;
+            }
+            if !eof {
+                continue;
+            }
+            let expected = self.delay_total as u64
+                + (self.real_in_frames as f64 * self.out_rate as f64 / self.in_rate as f64).ceil()
+                    as u64;
+            if self.total_out_frames >= expected {
+                break;
+            }
+            // else loop: feed another silence chunk to flush the tail.
+        }
+        Ok(())
+    }
+}
+
+/// Push samples into the ring, aborting the moment the epoch moves
+/// (a load/seek/stop is in flight — stale samples must not land after
+/// the output thread's flush+ack). Returns false if aborted.
+fn push_to_ring(
+    producer: &mut Producer<i32>,
+    samples: &[i32],
+    shared: &Shared,
+    seen_epoch: u64,
+) -> bool {
+    for &sample in samples {
+        if shared.epoch.load(Ordering::SeqCst) != seen_epoch {
+            return false;
+        }
+        while producer.push(sample).is_err() {
+            if shared.epoch.load(Ordering::SeqCst) != seen_epoch {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+    true
+}
+
+fn decode_thread(
+    mut producer: Producer<i32>,
+    cmd_rx: crossbeam_channel::Receiver<DecodeCommand>,
+    evt_tx: crossbeam_channel::Sender<DecodeEvent>,
+    shared: Arc<Shared>,
+) {
+    use crossbeam_channel::TryRecvError;
+    let mut decoder: Option<SymphoniaDecoder> = None;
+    let mut production_paused = false;
+    let mut production_finished = false;
+    // Epoch of the load/seek/stop most recently handled. Production is
+    // aborted the moment the shared epoch moves past this, so no stale
+    // samples can land in the ring after the output thread's flush+ack.
+    let mut seen_epoch: u64 = 0;
+    // Frames produced in the current epoch timeline (seek target based);
+    // gapless boundary markers are taken from this counter.
+    let mut frames_timeline: u64 = 0;
+    // Source-file position of the current decoder (seek-aware). Unlike
+    // frames_timeline (epoch-relative, for boundary markers), this is
+    // what CUE end boundaries compare against.
+    let mut source_timeline: u64 = 0;
+    let mut production_channels: usize = 2;
+    let mut resampler: Option<ResamplerWrapper> = None;
+    let mut resampled_out: Vec<i32> = Vec::new();
+    let mut current_end: Option<u64> = None;
+    let mut buf = vec![0i32; CHUNK_FRAMES * 2];
+
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(DecodeCommand::Shutdown) => break,
+            Ok(DecodeCommand::SetPaused(p)) => production_paused = p,
+            Ok(DecodeCommand::Load {
+                path,
+                epoch,
+                start,
+                end,
+            }) => {
+                seen_epoch = epoch;
+                resampler = None;
+                wait_ack(&shared, epoch);
+                shared.decode_eof.store(false, Ordering::SeqCst);
+                production_finished = false;
+                current_end = end;
+                match SymphoniaDecoder::open(&path) {
+                    Ok(mut d) => {
+                        let info = d.stream_info();
+                        let ch = info.channels.max(1) as usize;
+                        production_channels = ch;
+                        frames_timeline = start.unwrap_or(0);
+                        source_timeline = start.unwrap_or(0);
+                        buf.resize(CHUNK_FRAMES * ch, 0);
+                        match start {
+                            Some(s) => match d.seek(s) {
+                                Ok(()) => {
+                                    decoder = Some(d);
+                                    production_paused = shared.paused.load(Ordering::SeqCst);
+                                    let _ = evt_tx.send(DecodeEvent::Loaded(info));
+                                }
+                                Err(e) => {
+                                    decoder = None;
+                                    let _ = evt_tx.send(DecodeEvent::Failed(e.to_string()));
+                                }
+                            },
+                            None => {
+                                decoder = Some(d);
+                                production_paused = shared.paused.load(Ordering::SeqCst);
+                                let _ = evt_tx.send(DecodeEvent::Loaded(info));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        decoder = None;
+                        let _ = evt_tx.send(DecodeEvent::Failed(e.to_string()));
+                    }
+                }
+            }
+            Ok(DecodeCommand::Seek { frames, epoch }) => {
+                seen_epoch = epoch;
+                resampler = None;
+                wait_ack(&shared, epoch);
+                shared.decode_eof.store(false, Ordering::SeqCst);
+                production_finished = false;
+                match decoder.as_mut() {
+                    Some(d) => match d.seek(frames) {
+                        Ok(()) => {
+                            frames_timeline = frames;
+                            source_timeline = frames;
+                            let _ = evt_tx.send(DecodeEvent::SeekDone);
+                        }
+                        Err(e) => {
+                            let _ = evt_tx.send(DecodeEvent::Failed(e.to_string()));
+                        }
+                    },
+                    None => {
+                        let _ = evt_tx
+                            .send(DecodeEvent::Failed("seek with no track loaded".to_string()));
+                    }
+                }
+            }
+            Ok(DecodeCommand::LoadGapless {
+                path,
+                index,
+                start,
+                end,
+            }) => {
+                // No epoch bump, no ack wait: the ring keeps flowing and
+                // the boundary is recorded at the current production
+                // counter. The output thread flips the visible track
+                // index when playback crosses it.
+                match SymphoniaDecoder::open(&path) {
+                    Ok(mut d) => {
+                        let info = d.stream_info();
+                        let ch = info.channels.max(1) as usize;
+                        production_channels = ch;
+                        // Keep the resampler across a gapless boundary
+                        // when the source rate is unchanged (continuity).
+                        let keep = resampler
+                            .as_ref()
+                            .map(|w| w.in_rate == info.sample_rate)
+                            .unwrap_or(false);
+                        if resampler.is_some() && !keep {
+                            resampler = None;
+                        }
+                        buf.resize(CHUNK_FRAMES * ch, 0);
+                        current_end = end;
+                        source_timeline = start.unwrap_or(0);
+                        let seek_result = match start {
+                            Some(s) => d.seek(s),
+                            None => Ok(()),
+                        };
+                        match seek_result {
+                            Ok(()) => {
+                                decoder = Some(d);
+                                production_finished = false;
+                                shared.decode_eof.store(false, Ordering::SeqCst);
+                                let _ = evt_tx.send(DecodeEvent::Boundary {
+                                    index,
+                                    absolute_frame: frames_timeline,
+                                    track_start: start,
+                                });
+                                let _ = evt_tx.send(DecodeEvent::Loaded(info));
+                            }
+                            Err(e) => {
+                                production_finished = true;
+                                shared.decode_eof.store(true, Ordering::SeqCst);
+                                let _ = evt_tx.send(DecodeEvent::Failed(e.to_string()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        production_finished = true;
+                        shared.decode_eof.store(true, Ordering::SeqCst);
+                        let _ = evt_tx.send(DecodeEvent::Failed(e.to_string()));
+                    }
+                }
+            }
+            Ok(DecodeCommand::Stop { epoch }) => {
+                seen_epoch = epoch;
+                resampler = None;
+                wait_ack(&shared, epoch);
+                decoder = None;
+                current_end = None;
+                production_finished = false;
+                shared.decode_eof.store(false, Ordering::SeqCst);
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {
+                if production_paused || production_finished {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if shared.epoch.load(Ordering::SeqCst) != seen_epoch {
+                    // A load/seek/stop is in flight; its command is queued
+                    // and will be handled at the top of the loop. Produce
+                    // nothing until then.
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                if let Some(end) = current_end {
+                    if source_timeline >= end && !production_finished {
+                        // CUE-track end reached: flush and signal EOF
+                        // exactly like a natural track end.
+                        if let Some(w) = resampler.as_mut() {
+                            resampled_out.clear();
+                            match w.process_stage(true, &mut resampled_out) {
+                                Ok(()) => {
+                                    push_to_ring(
+                                        &mut producer,
+                                        &resampled_out,
+                                        &shared,
+                                        seen_epoch,
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx
+                                        .send(DecodeEvent::Failed(format!("resampler flush: {e}")));
+                                }
+                            }
+                        }
+                        production_finished = true;
+                        shared.decode_eof.store(true, Ordering::SeqCst);
+                        let _ = evt_tx.send(DecodeEvent::Ended);
+                        continue;
+                    }
+                }
+                let Some(d) = decoder.as_mut() else {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                if producer.slots() < buf.len() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                // Engage the resampler when the negotiated output rate
+                // differs from the source rate (ALSA nearest-rate fallback).
+                let target_rate = shared.output_rate.load(Ordering::SeqCst) as u32;
+                let source_rate = d.stream_info().sample_rate;
+                if target_rate > 0 && target_rate != source_rate {
+                    let needs_new = match &resampler {
+                        None => true,
+                        Some(w) => {
+                            w.in_rate != source_rate
+                                || w.out_rate != target_rate
+                                || w.channels != production_channels
+                        }
+                    };
+                    if needs_new {
+                        match ResamplerWrapper::new(source_rate, target_rate, production_channels) {
+                            Ok(w) => resampler = Some(w),
+                            Err(e) => {
+                                production_finished = true;
+                                shared.decode_eof.store(true, Ordering::SeqCst);
+                                let _ = evt_tx.send(DecodeEvent::Failed(format!("resampler: {e}")));
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    resampler = None;
+                }
+                match d.next_chunk(&mut buf) {
+                    Ok(0) => {
+                        if let Some(w) = resampler.as_mut() {
+                            resampled_out.clear();
+                            match w.process_stage(true, &mut resampled_out) {
+                                Ok(()) => {
+                                    push_to_ring(
+                                        &mut producer,
+                                        &resampled_out,
+                                        &shared,
+                                        seen_epoch,
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx
+                                        .send(DecodeEvent::Failed(format!("resampler flush: {e}")));
+                                }
+                            }
+                        }
+                        production_finished = true;
+                        shared.decode_eof.store(true, Ordering::SeqCst);
+                        let _ = evt_tx.send(DecodeEvent::Ended);
+                    }
+                    Ok(n) => {
+                        let n = if let Some(end) = current_end {
+                            let budget = (end.saturating_sub(source_timeline) as usize)
+                                .saturating_mul(production_channels.max(1));
+                            n.min(budget)
+                        } else {
+                            n
+                        };
+                        frames_timeline += (n / production_channels.max(1)) as u64;
+                        source_timeline += (n / production_channels.max(1)) as u64;
+                        if let Some(w) = resampler.as_mut() {
+                            w.stage.extend_from_slice(&buf[..n]);
+                            resampled_out.clear();
+                            match w.process_stage(false, &mut resampled_out) {
+                                Ok(()) => {
+                                    push_to_ring(
+                                        &mut producer,
+                                        &resampled_out,
+                                        &shared,
+                                        seen_epoch,
+                                    );
+                                }
+                                Err(e) => {
+                                    production_finished = true;
+                                    shared.decode_eof.store(true, Ordering::SeqCst);
+                                    let _ =
+                                        evt_tx.send(DecodeEvent::Failed(format!("resampler: {e}")));
+                                }
+                            }
+                        } else {
+                            push_to_ring(&mut producer, &buf[..n], &shared, seen_epoch);
+                        }
+                    }
+                    Err(e) => {
+                        production_finished = true;
+                        shared.decode_eof.store(true, Ordering::SeqCst);
+                        let _ = evt_tx.send(DecodeEvent::Failed(e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Linear fade-in ramp state: gain rises 0 → 1 over `total` frames.
+struct FadeIn {
+    remaining: u64,
+    total: u64,
+}
+
+impl FadeIn {
+    fn apply(&mut self, samples: &mut [i32], channels: usize) {
+        if self.remaining == 0 || self.total == 0 {
+            return;
+        }
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            if self.remaining == 0 {
+                break;
+            }
+            let done = self.total - self.remaining;
+            let gain = done as f64 / self.total as f64;
+            if gain < 1.0 {
+                for s in &mut samples[f * channels..(f + 1) * channels] {
+                    *s = (*s as f64 * gain) as i32;
+                }
+            }
+            self.remaining -= 1;
+        }
+    }
+}
+
+/// Linear fade-out over exactly the frames present in `samples`.
+fn apply_fade_out(samples: &mut [i32], channels: usize) {
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return;
+    }
+    for f in 0..frames {
+        let gain = 1.0 - (f as f64 / frames as f64);
+        if gain < 1.0 {
+            for s in &mut samples[f * channels..(f + 1) * channels] {
+                *s = (*s as f64 * gain) as i32;
+            }
+        }
+    }
+}
+
+/// Collect up to `max_samples` whole-frame samples for a fade-out tail:
+/// front of `buffer` first, then the ring. Returns the tail and how many
+/// of its samples came from `buffer` (so a pause can drain just those).
+fn collect_tail(
+    buffer: &[i32],
+    consumer: &mut Consumer<i32>,
+    max_samples: usize,
+    channels: usize,
+) -> (Vec<i32>, usize) {
+    let from_buf = (buffer.len() / channels * channels).min(max_samples);
+    let mut tail: Vec<i32> = buffer[..from_buf].to_vec();
+    while tail.len() < max_samples {
+        match consumer.pop() {
+            Ok(s) => tail.push(s),
+            Err(_) => break,
+        }
+    }
+    let whole = tail.len() / channels * channels;
+    tail.truncate(whole);
+    (tail, from_buf)
+}
+
+enum OutputSource {
+    Fixed(Box<dyn Output>),
+    Factory(Box<dyn OutputFactory>),
+}
+
+/// Cross gapless boundaries whose epoch-timeline frame has been
+/// reached, rebasing the reported position onto the new track's file
+/// timeline (`epoch_adjust` accumulates track_start − boundary_frame
+/// per crossing) and storing the reported position.
+fn process_boundaries(
+    shared: &Shared,
+    seek_base: u64,
+    played_since_seek: u64,
+    epoch_adjust: &mut i64,
+) {
+    let mut position = (seek_base + played_since_seek).saturating_add_signed(*epoch_adjust);
+    if let Ok(mut q) = shared.boundaries.lock() {
+        loop {
+            let crossed = q
+                .front()
+                .map(|&(_, frame, _)| frame <= (position as i64 - *epoch_adjust).max(0) as u64);
+            if !crossed.unwrap_or(false) {
+                break;
+            }
+            if let Some((index, frame, track_start)) = q.pop_front() {
+                *epoch_adjust += track_start.unwrap_or(0) as i64 - frame as i64;
+                shared.current_index.store(index as u64, Ordering::SeqCst);
+                position = (seek_base + played_since_seek).saturating_add_signed(*epoch_adjust);
+            }
+        }
+    }
+    shared.position_frames.store(position, Ordering::SeqCst);
+}
+
+type OutputPair = (Option<Box<dyn Output>>, Option<Box<dyn OutputFactory>>);
+
+fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<Shared>) {
+    let (mut current, mut factory): OutputPair = match source {
+        OutputSource::Fixed(o) => (Some(o), None),
+        OutputSource::Factory(f) => (None, Some(f)),
+    };
+    let mut channels = current
+        .as_ref()
+        .map(|o| o.channels().max(1) as usize)
+        .unwrap_or(2);
+    let mut chunk_samples = CHUNK_FRAMES * channels;
+    let mut buffer: Vec<i32> = Vec::with_capacity(chunk_samples);
+    // Epoch starts at 0 and only bumps from user commands; hardcoding the
+    // initial value avoids missing the first bump if this thread is
+    // scheduled after the controller has already processed a Play.
+    let mut last_epoch: u64 = 0;
+    let mut seek_base: u64 = 0;
+    let mut played_since_seek: u64 = 0;
+    let mut epoch_adjust: i64 = 0;
+    let mut fade_frames: u64 = if shared.fades_enabled {
+        ((current.as_ref().map(|o| o.sample_rate()).unwrap_or(48_000) / 1000)
+            * shared.fade_ms.max(1)) as u64
+    } else {
+        0
+    };
+    let mut fade_in = FadeIn {
+        remaining: 0,
+        total: fade_frames,
+    };
+    let mut prev_paused = false;
+    // DSP gain staging: starts at the configured volume (no startup
+    // slew), ReplayGain slews in under the fade-in.
+    let mut vol_db_current = f64::from_bits(shared.volume_target_db_bits.load(Ordering::SeqCst));
+    let mut rg_current: f64 = 1.0;
+    let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut scratch_f64: Vec<f64> = Vec::new();
+    let mut scratch_dsp: Vec<i32> = Vec::new();
+    let mut eq_state: Option<ParametricEq> = None;
+    let mut cf_state: Option<Crossfeed> = None;
+    let mut eq_seen_gen: u64 = u64::MAX;
+    let mut eq_seen_rate: u32 = 0;
+    if let Some(o) = &current {
+        shared
+            .output_rate
+            .store(o.sample_rate() as u64, Ordering::SeqCst);
+        shared
+            .output_bit_perfect
+            .store(o.is_bit_perfect(), Ordering::SeqCst);
+    }
+
+    loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let epoch = shared.epoch.load(Ordering::SeqCst);
+        if epoch != last_epoch {
+            // Flush handshake: drop everything stale, reset position to
+            // the seek target, then ack so the decode thread may proceed.
+            // First, a short fade-out tail of the stale audio so the DAC
+            // does not click on the discontinuity.
+            if fade_frames > 0 {
+                let (mut tail, _) = collect_tail(
+                    &buffer,
+                    &mut consumer,
+                    fade_frames as usize * channels,
+                    channels,
+                );
+                if !tail.is_empty() {
+                    apply_fade_out(&mut tail, channels);
+                    if let Some(out) = current.as_mut() {
+                        if let Err(e) = out.write_interleaved_i32(&tail) {
+                            shared.set_error(e.to_string());
+                        }
+                    }
+                }
+            }
+            buffer.clear();
+            if let Ok(mut q) = shared.boundaries.lock() {
+                q.clear();
+            }
+            while consumer.pop().is_ok() {}
+            played_since_seek = 0;
+            epoch_adjust = 0;
+            seek_base = shared.seek_target.load(Ordering::SeqCst);
+            shared.position_frames.store(seek_base, Ordering::SeqCst);
+            shared.acked_epoch.store(epoch, Ordering::SeqCst);
+            last_epoch = epoch;
+            fade_in.remaining = fade_frames;
+            continue;
+        }
+        // Stream-format change (new track loaded): reopen the output
+        // only if rate/channels/bits actually differ. Same-format
+        // gapless tracks keep the existing output sample-continuous.
+        // Deferred while paused so held audio is not flushed early.
+        if !shared.paused.load(Ordering::SeqCst) {
+            if let Some(info) = shared.take_pending_info() {
+                let need_reopen = match &current {
+                    None => true,
+                    Some(o) => {
+                        o.sample_rate() != info.sample_rate
+                            || o.channels() != info.channels
+                            || (info.bits_per_sample != 0
+                                && o.bits_per_sample() != info.bits_per_sample)
+                    }
+                };
+                if need_reopen {
+                    // Flush held whole frames with the old output first.
+                    if let Some(old) = current.as_mut() {
+                        let whole = buffer.len() / channels * channels;
+                        if whole > 0 {
+                            if let Err(e) = old.write_interleaved_i32(&buffer[..whole]) {
+                                shared.set_error(e.to_string());
+                            }
+                        }
+                    }
+                    buffer.clear();
+                    if let Some(old) = current.take() {
+                        match &mut factory {
+                            Some(f) => f.recycle(old),
+                            None => drop(old),
+                        }
+                    }
+                    match &mut factory {
+                        Some(f) => match f.open(info) {
+                            Ok(new_out) => {
+                                channels = new_out.channels().max(1) as usize;
+                                chunk_samples = CHUNK_FRAMES * channels;
+                                if shared.fades_enabled {
+                                    fade_frames = ((new_out.sample_rate() / 1000)
+                                        * shared.fade_ms.max(1))
+                                        as u64;
+                                    fade_in.total = fade_frames;
+                                    fade_in.remaining = fade_frames;
+                                }
+                                shared
+                                    .output_rate
+                                    .store(new_out.sample_rate() as u64, Ordering::SeqCst);
+                                shared
+                                    .output_bit_perfect
+                                    .store(new_out.is_bit_perfect(), Ordering::SeqCst);
+                                current = Some(new_out);
+                            }
+                            Err(e) => shared.set_error(e.to_string()),
+                        },
+                        None => {
+                            shared.set_error(format!(
+                                "track format ({} Hz/{} ch/{}-bit) differs from the fixed \
+                                 output; reopening requires Player::with_factory",
+                                info.sample_rate, info.channels, info.bits_per_sample
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if current.is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        // Rebuild EQ/crossfeed states when config or rate changed.
+        {
+            let gen = shared.eq_generation.load(Ordering::SeqCst);
+            let rate = current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
+            if gen != eq_seen_gen || rate != eq_seen_rate {
+                let (bands, cf_cfg) = shared
+                    .eq_config
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                eq_state = if bands.is_empty() || rate == 0 {
+                    None
+                } else {
+                    Some(ParametricEq::new(rate as f64, &bands, channels))
+                };
+                cf_state = match cf_cfg {
+                    Some(c) if channels == 2 && rate > 0 => Some(Crossfeed::new(rate as f64, &c)),
+                    _ => None,
+                };
+                eq_seen_gen = gen;
+                eq_seen_rate = rate;
+            }
+        }
+        if shared.paused.load(Ordering::SeqCst) {
+            if !prev_paused {
+                prev_paused = true;
+                if fade_frames > 0 {
+                    // Fade out a short tail, then hold the remaining
+                    // audio untouched in the buffer/ring for resume.
+                    let (mut tail, consumed) = collect_tail(
+                        &buffer,
+                        &mut consumer,
+                        fade_frames as usize * channels,
+                        channels,
+                    );
+                    if !tail.is_empty() {
+                        apply_fade_out(&mut tail, channels);
+                        if let Some(out) = current.as_mut() {
+                            if let Err(e) = out.write_interleaved_i32(&tail) {
+                                shared.set_error(e.to_string());
+                            }
+                        }
+                    }
+                    let n = consumed.min(buffer.len());
+                    buffer.drain(..n);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        if prev_paused {
+            prev_paused = false;
+            fade_in.remaining = fade_frames;
+        }
+        match consumer.pop() {
+            Ok(sample) => {
+                buffer.push(sample);
+                if buffer.len() >= chunk_samples {
+                    // Write only whole frames; retain any partial frame.
+                    let whole = buffer.len() / channels * channels;
+                    let frames = (whole / channels) as u64;
+                    fade_in.apply(&mut buffer[..whole], channels);
+                    let write_result = {
+                        let out_rate = current
+                            .as_ref()
+                            .map(|o| o.sample_rate())
+                            .unwrap_or(48_000)
+                            .max(1) as f64;
+                        let chunk_secs = frames as f64 / out_rate;
+                        let vol_target =
+                            f64::from_bits(shared.volume_target_db_bits.load(Ordering::SeqCst));
+                        let max_delta = 60.0 * chunk_secs / 0.05;
+                        let vol_end = vol_db_current
+                            + (vol_target - vol_db_current).clamp(-max_delta, max_delta);
+                        let rg_target =
+                            f64::from_bits(shared.rg_target_gain_bits.load(Ordering::SeqCst));
+                        let rg_end =
+                            rg_target + (rg_current - rg_target) * (-chunk_secs / 0.005).exp();
+                        let filters_active = eq_state.is_some() || cf_state.is_some();
+                        if vol_db_current == 0.0
+                            && vol_end == 0.0
+                            && rg_current == 1.0
+                            && rg_end == 1.0
+                            && !filters_active
+                        {
+                            // Bit-perfect bypass: no float conversion.
+                            current
+                                .as_mut()
+                                .expect("output opened")
+                                .write_interleaved_i32(&buffer[..whole])
+                        } else {
+                            let target_bits =
+                                current.as_ref().map(|o| o.bits_per_sample()).unwrap_or(16);
+                            if filters_active {
+                                scratch_f64.clear();
+                                scratch_f64.reserve(whole);
+                                for &s in &buffer[..whole] {
+                                    scratch_f64.push(s as f64 / 2147483648.0 * rg_end);
+                                }
+                                if let Some(eq) = eq_state.as_mut() {
+                                    eq.process(&mut scratch_f64, channels);
+                                }
+                                if let Some(cf) = cf_state.as_mut() {
+                                    cf.process_stereo(&mut scratch_f64);
+                                }
+                                quantize_f64(
+                                    &scratch_f64,
+                                    channels,
+                                    db_to_gain(vol_db_current),
+                                    db_to_gain(vol_end),
+                                    target_bits,
+                                    &mut rng_state,
+                                    &mut scratch_dsp,
+                                );
+                            } else {
+                                apply_gain_dither(
+                                    &buffer[..whole],
+                                    channels,
+                                    db_to_gain(vol_db_current) * rg_current,
+                                    db_to_gain(vol_end) * rg_end,
+                                    target_bits,
+                                    &mut rng_state,
+                                    &mut scratch_f64,
+                                    &mut scratch_dsp,
+                                );
+                            }
+                            vol_db_current = vol_end;
+                            rg_current = rg_end;
+                            current
+                                .as_mut()
+                                .expect("output opened")
+                                .write_interleaved_i32(&scratch_dsp)
+                        }
+                    };
+                    match write_result {
+                        Ok(()) => {
+                            played_since_seek += frames;
+                            shared
+                                .position_frames
+                                .store(seek_base + played_since_seek, Ordering::SeqCst);
+                            process_boundaries(
+                                &shared,
+                                seek_base,
+                                played_since_seek,
+                                &mut epoch_adjust,
+                            );
+                        }
+                        Err(e) => shared.set_error(e.to_string()),
+                    }
+                    buffer.drain(..whole);
+                }
+            }
+            Err(_) => {
+                // Ring momentarily empty: flush only whole frames and
+                // retain a partial frame tail (the producer pushes
+                // sample-by-sample, so we may catch it mid-frame).
+                let whole = buffer.len() / channels * channels;
+                if whole > 0 {
+                    let frames = (whole / channels) as u64;
+                    fade_in.apply(&mut buffer[..whole], channels);
+                    let write_result = {
+                        let out_rate = current
+                            .as_ref()
+                            .map(|o| o.sample_rate())
+                            .unwrap_or(48_000)
+                            .max(1) as f64;
+                        let chunk_secs = frames as f64 / out_rate;
+                        let vol_target =
+                            f64::from_bits(shared.volume_target_db_bits.load(Ordering::SeqCst));
+                        let max_delta = 60.0 * chunk_secs / 0.05;
+                        let vol_end = vol_db_current
+                            + (vol_target - vol_db_current).clamp(-max_delta, max_delta);
+                        let rg_target =
+                            f64::from_bits(shared.rg_target_gain_bits.load(Ordering::SeqCst));
+                        let rg_end =
+                            rg_target + (rg_current - rg_target) * (-chunk_secs / 0.005).exp();
+                        let filters_active = eq_state.is_some() || cf_state.is_some();
+                        if vol_db_current == 0.0
+                            && vol_end == 0.0
+                            && rg_current == 1.0
+                            && rg_end == 1.0
+                            && !filters_active
+                        {
+                            // Bit-perfect bypass: no float conversion.
+                            current
+                                .as_mut()
+                                .expect("output opened")
+                                .write_interleaved_i32(&buffer[..whole])
+                        } else {
+                            let target_bits =
+                                current.as_ref().map(|o| o.bits_per_sample()).unwrap_or(16);
+                            if filters_active {
+                                scratch_f64.clear();
+                                scratch_f64.reserve(whole);
+                                for &s in &buffer[..whole] {
+                                    scratch_f64.push(s as f64 / 2147483648.0 * rg_end);
+                                }
+                                if let Some(eq) = eq_state.as_mut() {
+                                    eq.process(&mut scratch_f64, channels);
+                                }
+                                if let Some(cf) = cf_state.as_mut() {
+                                    cf.process_stereo(&mut scratch_f64);
+                                }
+                                quantize_f64(
+                                    &scratch_f64,
+                                    channels,
+                                    db_to_gain(vol_db_current),
+                                    db_to_gain(vol_end),
+                                    target_bits,
+                                    &mut rng_state,
+                                    &mut scratch_dsp,
+                                );
+                            } else {
+                                apply_gain_dither(
+                                    &buffer[..whole],
+                                    channels,
+                                    db_to_gain(vol_db_current) * rg_current,
+                                    db_to_gain(vol_end) * rg_end,
+                                    target_bits,
+                                    &mut rng_state,
+                                    &mut scratch_f64,
+                                    &mut scratch_dsp,
+                                );
+                            }
+                            vol_db_current = vol_end;
+                            rg_current = rg_end;
+                            current
+                                .as_mut()
+                                .expect("output opened")
+                                .write_interleaved_i32(&scratch_dsp)
+                        }
+                    };
+                    match write_result {
+                        Ok(()) => {
+                            played_since_seek += frames;
+                            shared
+                                .position_frames
+                                .store(seek_base + played_since_seek, Ordering::SeqCst);
+                            process_boundaries(
+                                &shared,
+                                seek_base,
+                                played_since_seek,
+                                &mut epoch_adjust,
+                            );
+                        }
+                        Err(e) => shared.set_error(e.to_string()),
+                    }
+                    buffer.drain(..whole);
+                }
+                process_boundaries(&shared, seek_base, played_since_seek, &mut epoch_adjust);
+                if shared.decode_eof.load(Ordering::SeqCst) && buffer.len() < channels {
+                    shared.playback_finished.store(true, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Begin playing `path` as queue track `index` via a fresh epoch
+/// (flush-flavoured load used by Play/PlayQueue/Next/Prev; gapless
+/// auto-advance uses DecodeCommand::LoadGapless instead).
+fn start_track(
+    shared: &Shared,
+    dec_tx: &crossbeam_channel::Sender<DecodeCommand>,
+    item: QueueItem,
+    index: usize,
+) {
+    shared.playback_finished.store(false, Ordering::SeqCst);
+    shared.decode_eof.store(false, Ordering::SeqCst);
+    shared
+        .seek_target
+        .store(item.start.unwrap_or(0), Ordering::SeqCst);
+    let epoch = shared.bump_epoch();
+    shared.paused.store(false, Ordering::SeqCst);
+    let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+    let _ = dec_tx.send(DecodeCommand::Load {
+        path: item.path,
+        epoch,
+        start: item.start,
+        end: item.end,
+    });
+    shared.current_index.store(index as u64, Ordering::SeqCst);
+}
+
+fn controller_thread(
+    ui_rx: crossbeam_channel::Receiver<PlayerCommand>,
+    dec_tx: crossbeam_channel::Sender<DecodeCommand>,
+    dec_evt_rx: crossbeam_channel::Receiver<DecodeEvent>,
+    shared: Arc<Shared>,
+    output_handle: std::thread::JoinHandle<()>,
+    rg_mode_initial: ReplayGainMode,
+    rg_preamp_initial: f64,
+) {
+    let mut state = PlayerState::Stopped;
+    let mut shutdown_requested = false;
+    let mut queue: Vec<QueueItem> = Vec::new();
+    let mut current_idx: usize = 0;
+    let mut rg_mode = rg_mode_initial;
+    let mut rg_preamp_db = rg_preamp_initial;
+
+    macro_rules! handle_decode_event {
+        ($evt:expr) => {
+            match $evt {
+                DecodeEvent::SeekDone => {
+                    state = if shared.paused.load(Ordering::SeqCst) {
+                        PlayerState::Paused
+                    } else {
+                        PlayerState::Playing
+                    };
+                }
+                DecodeEvent::Failed(e) => {
+                    eprintln!("player: {e}");
+                    shared.paused.store(false, Ordering::SeqCst);
+                    let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+                    state = PlayerState::Stopped;
+                }
+                DecodeEvent::Loaded(info) => {
+                    if let Ok(mut slot) = shared.current_info.lock() {
+                        *slot = Some(info);
+                    }
+                    shared.set_pending_info(info);
+                    let rg = replaygain_linear(
+                        info.replaygain_track_db,
+                        info.replaygain_album_db,
+                        info.replaygain_peak,
+                        rg_preamp_db,
+                        rg_mode,
+                    );
+                    shared
+                        .rg_target_gain_bits
+                        .store(rg.to_bits(), Ordering::SeqCst);
+                }
+                DecodeEvent::Boundary {
+                    index,
+                    absolute_frame,
+                    track_start,
+                } => {
+                    if let Ok(mut q) = shared.boundaries.lock() {
+                        q.push_back((index, absolute_frame, track_start));
+                    }
+                }
+                DecodeEvent::Ended => {
+                    // Advance the queue gaplessly if a next track
+                    // exists; the output thread marks Ended only
+                    // when the ring actually drains.
+                    if current_idx + 1 < queue.len() {
+                        current_idx += 1;
+                        shared.playback_finished.store(false, Ordering::SeqCst);
+                        shared.decode_eof.store(false, Ordering::SeqCst);
+                        let _ = dec_tx.send(DecodeCommand::LoadGapless {
+                            path: queue[current_idx].path.clone(),
+                            index: current_idx,
+                            start: queue[current_idx].start,
+                            end: queue[current_idx].end,
+                        });
+                    }
+                }
+            }
+        };
+    }
+
+    while !shutdown_requested {
+        crossbeam_channel::select! {
+            recv(ui_rx) -> msg => {
+                match msg {
+                    Ok(PlayerCommand::Play(path)) => {
+                        queue.clear();
+                        queue.push(QueueItem::from(path));
+                        current_idx = 0;
+                        start_track(&shared, &dec_tx, queue[0].clone(), 0);
+                        state = PlayerState::Playing;
+                    }
+                    Ok(PlayerCommand::PlayQueue(paths)) => {
+                        if !paths.is_empty() {
+                            queue = paths;
+                            current_idx = 0;
+                            start_track(&shared, &dec_tx, queue[0].clone(), 0);
+                            state = PlayerState::Playing;
+                        }
+                    }
+                    Ok(PlayerCommand::LoadQueue(paths, index)) => {
+                        // Cue a queue without playing: state stays
+                        // Stopped, production paused, index visible to
+                        // MPRIS/UI. Play/Restart starts it via start_track.
+                        if index < paths.len() {
+                            queue = paths;
+                            current_idx = index;
+                            shared.playback_finished.store(false, Ordering::SeqCst);
+                            shared.decode_eof.store(false, Ordering::SeqCst);
+                            shared
+                                .seek_target
+                                .store(queue[index].start.unwrap_or(0), Ordering::SeqCst);
+                            let epoch = shared.bump_epoch();
+                            shared.paused.store(true, Ordering::SeqCst);
+                            let _ = dec_tx.send(DecodeCommand::SetPaused(true));
+                            let _ = dec_tx.send(DecodeCommand::Load {
+                                path: queue[index].path.clone(),
+                                epoch,
+                                start: queue[index].start,
+                                end: queue[index].end,
+                            });
+                            shared
+                                .current_index
+                                .store(index as u64, Ordering::SeqCst);
+                            state = PlayerState::Stopped;
+                        }
+                    }
+                    Ok(PlayerCommand::PlayQueueAt(paths, index)) => {
+                        if index < paths.len() {
+                            queue = paths;
+                            current_idx = index;
+                            start_track(&shared, &dec_tx, queue[index].clone(), index);
+                            state = PlayerState::Playing;
+                        }
+                    }
+                    Ok(PlayerCommand::Restart) => {
+                        if !queue.is_empty() {
+                            start_track(
+                                &shared,
+                                &dec_tx,
+                                queue[current_idx].clone(),
+                                current_idx,
+                            );
+                            state = PlayerState::Playing;
+                        }
+                    }
+                    Ok(PlayerCommand::Next) => {
+                        if current_idx + 1 < queue.len() {
+                            current_idx += 1;
+                            start_track(&shared, &dec_tx, queue[current_idx].clone(), current_idx);
+                            state = PlayerState::Playing;
+                        }
+                    }
+                    Ok(PlayerCommand::Prev) => {
+                        if !queue.is_empty() {
+                            current_idx = current_idx.saturating_sub(1);
+                            start_track(&shared, &dec_tx, queue[current_idx].clone(), current_idx);
+                            state = PlayerState::Playing;
+                        }
+                    }
+                    Ok(PlayerCommand::Pause) => {
+                        if state == PlayerState::Playing {
+                            shared.paused.store(true, Ordering::SeqCst);
+                            let _ = dec_tx.send(DecodeCommand::SetPaused(true));
+                            state = PlayerState::Paused;
+                        }
+                    }
+                    Ok(PlayerCommand::Resume) => {
+                        if state == PlayerState::Paused {
+                            shared.paused.store(false, Ordering::SeqCst);
+                            let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+                            state = PlayerState::Playing;
+                        }
+                    }
+                    Ok(PlayerCommand::Seek(frames)) => {
+                        if state != PlayerState::Stopped {
+                            shared.playback_finished.store(false, Ordering::SeqCst);
+                            shared.decode_eof.store(false, Ordering::SeqCst);
+                            shared.seek_target.store(frames, Ordering::SeqCst);
+                            let epoch = shared.bump_epoch();
+                            let _ = dec_tx.send(DecodeCommand::Seek { frames, epoch });
+                            if !shared.paused.load(Ordering::SeqCst) {
+                                state = PlayerState::Seeking;
+                            }
+                        }
+                    }
+                    Ok(PlayerCommand::Stop) => {
+                        shared.playback_finished.store(false, Ordering::SeqCst);
+                        shared.decode_eof.store(false, Ordering::SeqCst);
+                        shared.seek_target.store(0, Ordering::SeqCst);
+                        let epoch = shared.bump_epoch();
+                        shared.paused.store(false, Ordering::SeqCst);
+                        let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+                        let _ = dec_tx.send(DecodeCommand::Stop { epoch });
+                        shared.current_index.store(u64::MAX, Ordering::SeqCst);
+                        state = PlayerState::Stopped;
+                    }
+                    Ok(PlayerCommand::SetVolumeDb(db)) => {
+                        shared
+                            .volume_target_db_bits
+                            .store(db.to_bits(), Ordering::SeqCst);
+                    }
+                    Ok(PlayerCommand::SetReplayGain(mode, preamp_db)) => {
+                        rg_mode = mode;
+                        rg_preamp_db = preamp_db;
+                        if let Ok(slot) = shared.current_info.lock() {
+                            if let Some(info) = *slot {
+                                let rg = replaygain_linear(
+                                    info.replaygain_track_db,
+                                    info.replaygain_album_db,
+                                    info.replaygain_peak,
+                                    rg_preamp_db,
+                                    rg_mode,
+                                );
+                                shared
+                                    .rg_target_gain_bits
+                                    .store(rg.to_bits(), Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    Ok(PlayerCommand::SetEq(bands)) => {
+                        if let Ok(mut slot) = shared.eq_config.lock() {
+                            slot.0 = bands;
+                        }
+                        shared.eq_generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(PlayerCommand::SetCrossfeed(cfg)) => {
+                        if let Ok(mut slot) = shared.eq_config.lock() {
+                            slot.1 = cfg;
+                        }
+                        shared.eq_generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(PlayerCommand::Shutdown) | Err(_) => {
+                        shutdown_requested = true;
+                    }
+                }
+            }
+            recv(dec_evt_rx) -> msg => {
+                if let Ok(evt) = msg {
+                    handle_decode_event!(evt);
+                }
+                while let Ok(evt) = dec_evt_rx.try_recv() {
+                    handle_decode_event!(evt);
+                }
+            }
+            // 20 ms tick for finished/error checks below.
+            default => std::thread::sleep(Duration::from_millis(20)),
+        }
+
+        // Drain any decode events queued behind the one that woke us
+        // (e.g. a Boundary just before Ended) before tick transitions.
+        while let Ok(evt) = dec_evt_rx.try_recv() {
+            handle_decode_event!(evt);
+        }
+
+        if let Some(e) = shared.take_error() {
+            eprintln!("player: output error: {e}");
+            let epoch = shared.bump_epoch();
+            shared.paused.store(false, Ordering::SeqCst);
+            let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+            let _ = dec_tx.send(DecodeCommand::Stop { epoch });
+            state = PlayerState::Stopped;
+        }
+        if (state == PlayerState::Playing || state == PlayerState::Seeking)
+            && shared.playback_finished.load(Ordering::SeqCst)
+        {
+            state = PlayerState::Ended;
+        }
+        shared.state.store(state.to_u8(), Ordering::SeqCst);
+    }
+
+    let _ = dec_tx.send(DecodeCommand::Shutdown);
+    shared.shutdown.store(true, Ordering::SeqCst);
+    let _ = output_handle.join();
+}
+
+#[derive(Clone, Debug)]
+pub struct PlayerConfig {
+    /// 5 ms fade-in/out at transport discontinuities (play, pause,
+    /// resume, seek, stop) to suppress clicks. Never applied between
+    /// gapless tracks. Default on.
+    pub fades_enabled: bool,
+    pub fade_ms: u32,
+    /// Software volume in dB applied in the DSP path (0 = bypass).
+    pub volume_db: f64,
+    pub replaygain_mode: ReplayGainMode,
+    pub replaygain_preamp_db: f64,
+    /// Parametric EQ bands (empty = bypass).
+    pub eq_bands: Vec<EqBand>,
+    /// Stereo crossfeed (None = bypass).
+    pub crossfeed: Option<CrossfeedConfig>,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            fades_enabled: true,
+            fade_ms: 5,
+            volume_db: 0.0,
+            replaygain_mode: ReplayGainMode::Off,
+            replaygain_preamp_db: 0.0,
+            eq_bands: Vec::new(),
+            crossfeed: None,
+        }
+    }
+}
+
+/// Transport player owning the three engine threads. Send commands from
+/// any thread; poll [`Player::state`] / [`Player::position_frames`].
+pub struct Player {
+    cmd_tx: crossbeam_channel::Sender<PlayerCommand>,
+    shared: Arc<Shared>,
+    controller: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Player {
+    pub fn new(output: Box<dyn Output>) -> Self {
+        Self::with_config(output, PlayerConfig::default())
+    }
+
+    pub fn with_config(output: Box<dyn Output>, config: PlayerConfig) -> Self {
+        Self::with_source(OutputSource::Fixed(output), config)
+    }
+
+    /// Player whose output is (re)opened by `factory` whenever a track's
+    /// format (rate/channels/bits) differs from the current output.
+    /// Same-format gapless tracks keep the existing output untouched.
+    pub fn with_factory(factory: Box<dyn OutputFactory>, config: PlayerConfig) -> Self {
+        Self::with_source(OutputSource::Factory(factory), config)
+    }
+
+    fn with_source(source: OutputSource, config: PlayerConfig) -> Self {
+        let shared = Arc::new(Shared::new(config.fades_enabled, config.fade_ms));
+        shared
+            .volume_target_db_bits
+            .store(config.volume_db.to_bits(), Ordering::SeqCst);
+        if let Ok(mut slot) = shared.eq_config.lock() {
+            *slot = (config.eq_bands.clone(), config.crossfeed);
+        }
+        let (producer, consumer) = RingBuffer::new(RING_CAPACITY);
+        let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
+        let (dec_tx, dec_rx) = crossbeam_channel::unbounded();
+        let (evt_tx, evt_rx) = crossbeam_channel::unbounded();
+
+        let out_shared = Arc::clone(&shared);
+        let output_handle = std::thread::spawn(move || {
+            output_thread(source, consumer, out_shared);
+        });
+        let dec_shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            decode_thread(producer, dec_rx, evt_tx, dec_shared);
+        });
+        let ctrl_shared = Arc::clone(&shared);
+        let controller = std::thread::spawn(move || {
+            controller_thread(
+                ui_rx,
+                dec_tx,
+                evt_rx,
+                ctrl_shared,
+                output_handle,
+                config.replaygain_mode,
+                config.replaygain_preamp_db,
+            );
+        });
+
+        Self {
+            cmd_tx: ui_tx,
+            shared,
+            controller: Some(controller),
+        }
+    }
+
+    pub fn play(&self, path: impl Into<PathBuf>) {
+        let _ = self.cmd_tx.send(PlayerCommand::Play(path.into()));
+    }
+    pub fn play_queue(&self, paths: Vec<PathBuf>) {
+        let items = paths.into_iter().map(QueueItem::from).collect();
+        let _ = self.cmd_tx.send(PlayerCommand::PlayQueue(items));
+    }
+    pub fn play_queue_at(&self, paths: Vec<PathBuf>, index: usize) {
+        let items = paths.into_iter().map(QueueItem::from).collect();
+        let _ = self.cmd_tx.send(PlayerCommand::PlayQueueAt(items, index));
+    }
+    pub fn play_queue_items(&self, items: Vec<QueueItem>, index: usize) {
+        let _ = self.cmd_tx.send(PlayerCommand::PlayQueueAt(items, index));
+    }
+    /// Cue a queue at `index` without playing (used at app startup so
+    /// MPRIS/media keys and the UI see the first track immediately).
+    pub fn load_queue(&self, paths: Vec<PathBuf>, index: usize) {
+        let items = paths.into_iter().map(QueueItem::from).collect();
+        let _ = self.cmd_tx.send(PlayerCommand::LoadQueue(items, index));
+    }
+    pub fn load_queue_items(&self, items: Vec<QueueItem>, index: usize) {
+        let _ = self.cmd_tx.send(PlayerCommand::LoadQueue(items, index));
+    }
+    /// (Re)start the current queue track from the beginning.
+    pub fn restart(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::Restart);
+    }
+    /// Sample rate the output device was actually negotiated at
+    /// (0 = not opened yet). Differs from the source rate when the
+    /// resampler is engaged.
+    pub fn output_rate(&self) -> u32 {
+        self.shared.output_rate.load(Ordering::SeqCst) as u32
+    }
+    /// Whether the current output is a direct hardware path with no
+    /// hidden conversions (ALSA `hw:`), as opposed to shared mode.
+    pub fn output_is_bit_perfect(&self) -> bool {
+        self.shared.output_bit_perfect.load(Ordering::SeqCst)
+    }
+    pub fn next(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::Next);
+    }
+    pub fn prev(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::Prev);
+    }
+    /// Index of the track currently audible (updated at gapless
+    /// boundaries by the output thread), or None when stopped/none.
+    pub fn current_index(&self) -> Option<usize> {
+        let v = self.shared.current_index.load(Ordering::SeqCst);
+        if v == u64::MAX {
+            None
+        } else {
+            Some(v as usize)
+        }
+    }
+    pub fn pause(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::Pause);
+    }
+    pub fn resume(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::Resume);
+    }
+    pub fn stop(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::Stop);
+    }
+    pub fn seek(&self, frames: u64) {
+        let _ = self.cmd_tx.send(PlayerCommand::Seek(frames));
+    }
+    /// Software volume in dB (slew-limited in the output thread;
+    /// 0 dB with ReplayGain off is the bit-perfect bypass).
+    pub fn set_volume_db(&self, db: f64) {
+        let _ = self.cmd_tx.send(PlayerCommand::SetVolumeDb(db));
+    }
+    pub fn set_replaygain(&self, mode: ReplayGainMode, preamp_db: f64) {
+        let _ = self
+            .cmd_tx
+            .send(PlayerCommand::SetReplayGain(mode, preamp_db));
+    }
+    pub fn set_eq(&self, bands: Vec<EqBand>) {
+        let _ = self.cmd_tx.send(PlayerCommand::SetEq(bands));
+    }
+    pub fn set_crossfeed(&self, config: Option<CrossfeedConfig>) {
+        let _ = self.cmd_tx.send(PlayerCommand::SetCrossfeed(config));
+    }
+    pub fn state(&self) -> PlayerState {
+        PlayerState::from_u8(self.shared.state.load(Ordering::SeqCst))
+    }
+    pub fn position_frames(&self) -> u64 {
+        self.shared.position_frames.load(Ordering::SeqCst)
+    }
+    /// Stream info of the currently loaded track, once known.
+    pub fn current_info(&self) -> Option<StreamInfo> {
+        self.shared.current_info.lock().ok().and_then(|slot| *slot)
+    }
+    /// Poll until `target` is reached or `timeout` elapses.
+    pub fn wait_for_state(&self, target: PlayerState, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.state() == target {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.state() == target
+    }
+    pub fn shutdown(mut self) {
+        self.request_shutdown();
+    }
+    fn request_shutdown(&mut self) {
+        if let Some(handle) = self.controller.take() {
+            let _ = self.cmd_tx.send(PlayerCommand::Shutdown);
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.request_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::SymphoniaDecoder;
+    use crate::output::NullOutput;
+    use std::io::Cursor;
+    use symphonia::core::io::MediaSource;
+
+    fn wav16_stereo(frames: usize) -> Vec<u8> {
+        wav16_stereo_offset(frames, 0)
+    }
+
+    fn wav16_stereo_offset(frames: usize, offset: usize) -> Vec<u8> {
+        let data: Vec<u8> = (0..frames * 2)
+            .flat_map(|i| (((i + offset) % 30_000) as i16).to_le_bytes())
+            .collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&48000u32.to_le_bytes());
+        out.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        out
+    }
+
+    fn write_temp_wav(frames: usize, tag: &str) -> PathBuf {
+        write_temp_wav_offset(frames, tag, 0)
+    }
+
+    fn write_temp_wav_offset(frames: usize, tag: &str, offset: usize) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "muktosur-engine-test-{}-{tag}-{frames}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, wav16_stereo_offset(frames, offset)).unwrap();
+        path
+    }
+
+    fn expected_i32(sample_index: usize) -> i32 {
+        (((sample_index % 30_000) as i16) as i32) << 16
+    }
+
+    /// Output whose first write blocks until released, so tests can issue
+    /// transport commands at a deterministic point mid-playback.
+    struct GatedOutput {
+        recorded: Arc<Mutex<Vec<i32>>>,
+        entered: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+        written_frames: Arc<AtomicU64>,
+        channels: u16,
+    }
+
+    impl Output for GatedOutput {
+        fn write_interleaved_i32(&mut self, samples: &[i32]) -> Result<()> {
+            self.recorded.lock().unwrap().extend_from_slice(samples);
+            self.entered.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !self.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.written_frames.fetch_add(
+                (samples.len() / self.channels.max(1) as usize) as u64,
+                Ordering::SeqCst,
+            );
+            Ok(())
+        }
+        fn frames_written(&self) -> u64 {
+            self.written_frames.load(Ordering::SeqCst)
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+    }
+
+    fn wait_flag(flag: &AtomicBool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    fn test_player(output: Box<dyn Output>) -> Player {
+        Player::with_config(
+            output,
+            PlayerConfig {
+                fades_enabled: false,
+                fade_ms: 5,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn plays_to_completion_counting_frames() {
+        let source: Box<dyn MediaSource + Send> = Box::new(Cursor::new(wav16_stereo(20_000)));
+        let decoder = SymphoniaDecoder::open_source(source, Some("wav")).unwrap();
+        let mut out = NullOutput::new(2);
+        let stats = play_stream(decoder, &mut out).unwrap();
+        assert_eq!(stats.frames_played, 20_000);
+        assert_eq!(stats.info.sample_rate, 48_000);
+        assert_eq!(stats.info.channels, 2);
+    }
+
+    #[test]
+    fn seek_flushes_stale_audio_then_plays_from_target() {
+        let path = write_temp_wav(48_000, "seek");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let gated = GatedOutput {
+            recorded: Arc::clone(&recorded),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+        };
+        let player = test_player(Box::new(gated));
+        player.play(&path);
+
+        // Output is now blocked inside its first write (chunk 0 recorded).
+        assert!(
+            wait_flag(&entered, Duration::from_secs(5)),
+            "output entered first write"
+        );
+        let epoch_before = player.shared.acked_epoch.load(Ordering::SeqCst);
+        player.seek(20_000);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            player.shared.acked_epoch.load(Ordering::SeqCst),
+            epoch_before,
+            "flush must not ack while output is blocked in write"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "reaches Ended (state={:?})",
+            player.state()
+        );
+        // Position settles at the full length after the seek.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while player.position_frames() != 48_000 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(player.position_frames(), 48_000);
+        player.shutdown();
+
+        let rec = recorded.lock().unwrap();
+        // Recording = a contiguous prefix from frame 0 (however much was
+        // written before the flush) followed by contiguous audio from
+        // the seek target (frame 20,000 = sample 40,000) to the end.
+        let post_seek = 96_000 - 40_000;
+        assert!(rec.len() > post_seek, "prefix plus post-seek audio");
+        let prefix_len = rec.len() - post_seek;
+        for (i, &v) in rec[..prefix_len].iter().enumerate() {
+            assert_eq!(v, expected_i32(i), "prefix sample {i}");
+        }
+        for (k, &v) in rec[prefix_len..].iter().enumerate() {
+            assert_eq!(v, expected_i32(40_000 + k), "post-seek sample {k}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn pause_holds_position_and_resume_completes() {
+        let path = write_temp_wav(48_000, "pause");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let gated = GatedOutput {
+            recorded: Arc::clone(&recorded),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+        };
+        let player = test_player(Box::new(gated));
+        player.play(&path);
+        assert!(wait_flag(&entered, Duration::from_secs(5)));
+        player.pause();
+        // Wait until the controller has actually paused before releasing
+        // the gate; otherwise the output may write more chunks first.
+        assert!(
+            player.wait_for_state(PlayerState::Paused, Duration::from_secs(5)),
+            "reaches Paused"
+        );
+        let len_at_gate = recorded.lock().unwrap().len();
+        release.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            len_at_gate,
+            "no further audio written while paused"
+        );
+
+        player.resume();
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "completes after resume"
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 48_000 * 2);
+        player.shutdown();
+        std::fs::remove_file(&path).ok();
+    }
+
+    struct RecordingOutput {
+        recorded: Arc<Mutex<Vec<i32>>>,
+        written_frames: Arc<AtomicU64>,
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+    }
+
+    impl Output for RecordingOutput {
+        fn write_interleaved_i32(&mut self, samples: &[i32]) -> Result<()> {
+            self.recorded.lock().unwrap().extend_from_slice(samples);
+            self.written_frames.fetch_add(
+                (samples.len() / self.channels.max(1) as usize) as u64,
+                Ordering::SeqCst,
+            );
+            Ok(())
+        }
+        fn frames_written(&self) -> u64 {
+            self.written_frames.load(Ordering::SeqCst)
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn bits_per_sample(&self) -> u16 {
+            self.bits_per_sample
+        }
+    }
+
+    #[test]
+    fn fade_out_ramps_down() {
+        let mut s: Vec<i32> = [1000, 2000, 3000, 4000]
+            .iter()
+            .flat_map(|v| [v << 16, v << 16])
+            .collect();
+        apply_fade_out(&mut s, 2);
+        let lefts: Vec<i32> = s.iter().step_by(2).map(|v| v >> 16).collect();
+        assert_eq!(lefts, vec![1000, 1500, 1500, 1000]);
+    }
+
+    #[test]
+    fn fade_in_ramps_first_frames() {
+        let path = write_temp_wav(48_000, "fade");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = Player::with_config(Box::new(rec_out), PlayerConfig::default());
+        player.play(&path);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "reaches Ended (state={:?})",
+            player.state()
+        );
+        player.shutdown();
+
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 96_000);
+        for f in [0usize, 1, 2, 3, 100, 239, 240, 241] {
+            let gain = if f < 240 { f as f64 / 240.0 } else { 1.0 };
+            let expected = (expected_i32(2 * f) as f64 * gain) as i32;
+            assert_eq!(rec[2 * f], expected, "frame {f}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    struct RecordingFactory {
+        recorded: Arc<Mutex<Vec<i32>>>,
+        written_frames: Arc<AtomicU64>,
+        opens: Arc<AtomicU64>,
+    }
+
+    impl OutputFactory for RecordingFactory {
+        fn open(&mut self, info: StreamInfo) -> Result<Box<dyn Output>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(RecordingOutput {
+                recorded: Arc::clone(&self.recorded),
+                written_frames: Arc::clone(&self.written_frames),
+                channels: info.channels,
+                sample_rate: info.sample_rate,
+                bits_per_sample: info.bits_per_sample,
+            }))
+        }
+    }
+
+    #[test]
+    fn gapless_queue_plays_tracks_contiguously() {
+        let t1 = write_temp_wav_offset(48_000, "gap1", 0);
+        let t2 = write_temp_wav_offset(48_000, "gap2", 100_000);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let opens = Arc::new(AtomicU64::new(0));
+        let factory = RecordingFactory {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            opens: Arc::clone(&opens),
+        };
+        let player = Player::with_factory(
+            Box::new(factory),
+            PlayerConfig {
+                fades_enabled: false,
+                fade_ms: 5,
+                ..Default::default()
+            },
+        );
+        player.play_queue(vec![t1.clone(), t2.clone()]);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(15)),
+            "queue plays to Ended (state={:?})",
+            player.state()
+        );
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while player.current_index() != Some(1) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(player.current_index(), Some(1));
+        assert_eq!(
+            opens.load(Ordering::SeqCst),
+            1,
+            "same-format gapless track must not reopen the output"
+        );
+        player.shutdown();
+
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 192_000, "no silence inserted between tracks");
+        for i in 0..96_000 {
+            assert_eq!(rec[i], expected_i32(i), "track 1 sample {i}");
+        }
+        for i in 0..96_000 {
+            let expected = (((i + 100_000) % 30_000) as i32) << 16;
+            assert_eq!(rec[96_000 + i], expected, "track 2 sample {i}");
+        }
+        std::fs::remove_file(&t1).ok();
+        std::fs::remove_file(&t2).ok();
+    }
+
+    #[test]
+    fn resampler_converts_44100_to_48000_and_flushes() {
+        let mut w = ResamplerWrapper::new(44_100, 48_000, 2).unwrap();
+        let frames = 44_100usize;
+        let mut input: Vec<i32> = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 44_100.0).sin()
+                * 0.5
+                * 2147483648.0) as i32;
+            input.push(v);
+            input.push(v);
+        }
+        let mut out: Vec<i32> = Vec::new();
+        let mut pos = 0;
+        while pos < input.len() {
+            let end = (pos + 8192 * 2).min(input.len());
+            w.stage.extend_from_slice(&input[pos..end]);
+            pos = end;
+            w.process_stage(false, &mut out).unwrap();
+        }
+        w.process_stage(true, &mut out).unwrap();
+        let out_frames = out.len() / 2;
+        assert!(
+            (out_frames as i64 - 48_000).abs() <= 3,
+            "expected ~48000 output frames, got {out_frames}"
+        );
+        // t=1ms -> frame 48: sin(2π·440·0.001)·0.5 ≈ 0.184
+        let v1 = out[48 * 2] as f64 / 2147483648.0;
+        assert!((v1 - 0.184).abs() < 0.02, "sample at 1ms = {v1}");
+        // t=10ms -> frame 480: sin(2π·440·0.01)·0.5 ≈ 0.294
+        let v10 = out[480 * 2] as f64 / 2147483648.0;
+        assert!((v10 - 0.294).abs() < 0.02, "sample at 10ms = {v10}");
+    }
+
+    #[test]
+    fn volume_minus_6db_halves_samples() {
+        let path = write_temp_wav(48_000, "vol");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = Player::with_config(
+            Box::new(rec_out),
+            PlayerConfig {
+                fades_enabled: false,
+                volume_db: -6.020599913,
+                ..Default::default()
+            },
+        );
+        player.play(&path);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "reaches Ended (state={:?})",
+            player.state()
+        );
+        player.shutdown();
+
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 96_000);
+        for i in 0..96_000 {
+            let src = expected_i32(i) as f64;
+            let got = rec[i] as f64;
+            assert!(
+                (got - src * 0.5).abs() < 4.0 * 65536.0,
+                "sample {i}: got {got}, expected ≈{}",
+                src * 0.5
+            );
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn cue_ranges_play_gaplessly() {
+        let path = write_temp_wav_offset(48_000, "cue", 0);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = test_player(Box::new(rec_out));
+        let items = vec![
+            QueueItem {
+                path: path.clone(),
+                start: Some(10_000),
+                end: Some(20_000),
+            },
+            QueueItem {
+                path: path.clone(),
+                start: Some(30_000),
+                end: Some(40_000),
+            },
+        ];
+        player.play_queue_items(items, 0);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(15)),
+            "reaches Ended (state={:?})",
+            player.state()
+        );
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while player.current_index() != Some(1) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(player.current_index(), Some(1));
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while player.position_frames() != 40_000 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(player.position_frames(), 40_000);
+        player.shutdown();
+
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 40_000, "two 10k-frame ranges, nothing inserted");
+        for i in 0..20_000 {
+            assert_eq!(rec[i], expected_i32(20_000 + i), "range 1 sample {i}");
+        }
+        for i in 0..20_000 {
+            assert_eq!(
+                rec[20_000 + i],
+                expected_i32(60_000 + i),
+                "range 2 sample {i}"
+            );
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    fn write_temp_sine(tag: &str, freq: f64, left_only: bool) -> PathBuf {
+        let frames = 48_000usize;
+        let mut data: Vec<u8> = Vec::with_capacity(frames * 4);
+        for i in 0..frames {
+            let v = ((2.0 * std::f64::consts::PI * freq * i as f64 / 48_000.0).sin()
+                * 0.25
+                * 32767.0) as i16;
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&(if left_only { 0 } else { v }).to_le_bytes());
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&48000u32.to_le_bytes());
+        out.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&data);
+        let path = std::env::temp_dir().join(format!(
+            "muktosur-engine-test-{}-{tag}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, out).unwrap();
+        path
+    }
+
+    fn channel_rms(samples: &[i32], channel: usize) -> f64 {
+        let vals: Vec<f64> = samples
+            .iter()
+            .skip(channel)
+            .step_by(2)
+            .map(|v| *v as f64 / 2147483648.0)
+            .collect();
+        let tail = &vals[vals.len() / 2..];
+        let mean_sq = tail.iter().map(|v| v * v).sum::<f64>() / tail.len() as f64;
+        mean_sq.sqrt()
+    }
+
+    #[test]
+    fn eq_boosts_center_frequency() {
+        let path = write_temp_sine("eq", 1000.0, false);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = Player::with_config(
+            Box::new(rec_out),
+            PlayerConfig {
+                fades_enabled: false,
+                eq_bands: vec![EqBand::peaking(1000.0, 1.0, 6.020599913)],
+                ..Default::default()
+            },
+        );
+        player.play(&path);
+        assert!(player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)));
+        player.shutdown();
+        let rec = recorded.lock().unwrap();
+        let rms = channel_rms(&rec, 0);
+        // Input sine amp 0.25 -> RMS 0.1768; +6 dB at center -> ≈0.3536.
+        assert!(
+            (rms - 0.3536).abs() < 0.02,
+            "EQ boosted RMS expected ≈0.354, got {rms}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn crossfeed_creates_opposite_channel_signal() {
+        let path = write_temp_sine("cf", 100.0, true);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = Player::with_config(
+            Box::new(rec_out),
+            PlayerConfig {
+                fades_enabled: false,
+                crossfeed: Some(CrossfeedConfig::medium()),
+                ..Default::default()
+            },
+        );
+        player.play(&path);
+        assert!(player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)));
+        player.shutdown();
+        let rec = recorded.lock().unwrap();
+        let (l, r) = (channel_rms(&rec, 0), channel_rms(&rec, 1));
+        assert!((l - 0.1768).abs() < 0.035, "L RMS ≈0.177, got {l}");
+        assert!(
+            r > l * 0.35 && r < l * 0.65,
+            "R crossfeed RMS ≈0.5·L, got R={r} L={l}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn failed_load_ends_stopped() {
+        let player = test_player(Box::new(NullOutput::new(2)));
+        player.play("/nonexistent/muktosur-test-nope.wav");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(player.state(), PlayerState::Stopped);
+        player.shutdown();
+    }
+}

@@ -1,0 +1,102 @@
+# Muktosur — agent quick reference
+
+State: **v0.1.0-1, Phases 0–8 complete, installed on this machine**
+(Mint 22.3 / Ubuntu 24.04 noble, x86_64). `.deb`:
+`target/debian/muktosur_0.1.0-1_amd64.deb`. History/evidence:
+`PLAN.md` (per-phase logs). User docs: `README.md`.
+
+## Commands
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"   # rustup 1.100; NEVER apt cargo (1.75 too old)
+cargo test --workspace --all-features  # 41 tests, clippy clean
+cargo run -p muktosur-app --features gui        # GUI app
+cargo deb -p muktosur-app --features gui        # rebuild .deb (release)
+cargo build -p muktosur-audio --features alsa,pulse,opus,wavpack --bin player_cli
+```
+
+Bins: `probe_decode <file>` · `play_file <f> [--out raw:<p>|alsa:<dev>]` ·
+`player_cli <files...> [--out alsa:<dev>|pulse:|null|raw:<p>] [--volume-db N] [--rg track|album]`
+(stdin: `pause|resume|stop|seek N|play P|vol dB|pos|quit`).
+
+Install on device: `pkexec dpkg -i target/debian/muktosur_0.1.0-1_amd64.deb`
+(agent shell has no passwordless sudo; pkexec GUI prompt works). Deps are
+already installed on Mint 22.3; plain `dpkg -i` suffices.
+
+## Layout (key files)
+
+| File | Role |
+|---|---|
+| `crates/core/src/lib.rs` | `StreamInfo` (+ReplayGain fields), `SampleFormat` candidates/`pack_i32` |
+| `crates/core/src/dsp.rs` | gain/dither/`quantize_f64`, RG clamp, RBJ biquads, `ParametricEq`, `Crossfeed`, `parse_autoeq` |
+| `crates/audio/src/engine.rs` | `Player`: controller+decode+output threads, epoch flush, DSP staging, `QueueItem{path,start,end}`, rubato `ResamplerWrapper` |
+| `crates/audio/src/decode.rs` | `SymphoniaDecoder` streaming; MP4 trim (elst/iTunSMPB) + Opus preskip trim; `read_metadata`, `read_cover_art`; local registry/probe registration (opus/wavpack) |
+| `crates/audio/src/output_alsa.rs` | hw negotiation (exact→nearest rate+resample), ReserveDevice1 (zbus) |
+| `crates/audio/src/output_pulse.rs` | shared-mode backend, own mainloop thread, bounded channel |
+| `crates/audio/src/library.rs` | CUE + M3U8 parsers/writer |
+| `crates/app/src/gui.rs` | window/tabs/ColumnView/tick/settings/export/covers |
+| `crates/app/src/track_object.rs` | TrackObject GObject (cue_start/cue_end props) |
+| `crates/app/src/mpris.rs` | tokio thread; engine via `Weak<Player>`, state via command channel |
+| `crates/app/src/config.rs` | TOML config, `#[serde(default)]` everywhere |
+| `crates/app/packaging/` | desktop, metainfo, icons, changelog (cargo-deb config in app Cargo.toml) |
+
+Features: audio `alsa`(+zbus), `pulse`, `opus`, `wavpack` (app enables all);
+app `gui` = gtk4 `v4_14`.
+
+## Invariants — do not break
+
+- Canonical samples: interleaved **i32 left-justified**. Unity gain + no
+  EQ/crossfeed + RG off = integer bit-perfect bypass (tests assert exact).
+- DSP order: ReplayGain → EQ → crossfeed → volume → chunk limiter →
+  TPDF dither at device bit depth. Fades only at discontinuities, never
+  between gapless tracks (shared epoch = no fade).
+- Epoch flush: controller bumps epoch → output drains + acks → decode
+  seeks/loads. Producer aborts its chunk **per sample** on epoch change
+  (`push_to_ring` checks `seen_epoch` every sample).
+- Three timelines: `frames_timeline` (epoch, boundary markers),
+  `source_timeline` (current file position; CUE end checks),
+  reported position = `seek_base + played + epoch_adjust`
+  (file-absolute; `process_boundaries` must seed from it, not raw sum).
+- Same-format gapless: no epoch bump, no output reopen. Format change
+  (rate/ch/bits; bits 0 = any) reopens via factory, old output first.
+- Config playlist paths are maintained incrementally in `Config`
+  (source of truth). **Never** collect paths from async-loaded stores
+  at save time — loses not-yet-loaded tracks (fixed bug).
+- ALSA reservation: queue name first (`ALLOW_REPLACEMENT`, no
+  `DO_NOT_QUEUE`), side-thread `RequestRelease(200)`, poll
+  `PrimaryOwner` (8 s). `pcm` field declared before `reservation`
+  (drop order: device closes before name released).
+
+## Gotchas (hard-won)
+
+- Symphonia 0.6: `probe()` not `format()`; local `Probe`/`CodecRegistry`
+  via `register_enabled_*`; tags at `rev.media.tags` (`tag.raw.key`,
+  `RawValue`, `StandardTag::TrackTitle`); AAC/MP4 + Opus gapless = No
+  (wrapper trims: MP4 elst/iTunSMPB, OpusHead preskip + granule dur).
+- glib 0.21: `#[derive(glib::Properties)]` + `#[glib::derived_properties]`;
+  timeout returns `glib::ControlFlow::Continue`; `Propagation::{Stop,Proceed}`.
+- zbus 6: `connection::Builder::session().serve_at().build()`;
+  `DO_NOT_QUEUE` name conflicts return **Err**, not `Ok(Exists)`.
+- libpulse-binding: `standard::Mainloop::new() -> Option`,
+  `Context::new(&ml, name)`, `Stream::new(&mut ctx, …)`, `write_copy`.
+- WirePlumber can lose the analog sink after reservation cycles
+  (default becomes `auto_null`, silent). Fix: `systemctl --user restart
+  wireplumber`, then **relaunch the app** (its stream stays wedged on
+  the dead node; Play alone won't reopen it).
+- GUI verification: launch on real `:0` (flashes window ~seconds), drive
+  via `gdbus` MPRIS (Play/Pause/Seek/Quit), seed
+  `~/.config/muktosur/config.toml` first, delete after. Test fixtures:
+  regenerate with ffmpeg under `/tmp/opencode/muktosur-spikes/`.
+- Engine timing tests use gated/recorded outputs — deterministic only
+  via gates/flags; never assume first write = full chunk (partial
+  frame-aligned flushes happen).
+
+## TODO (post-0.1.0, priority order)
+
+1. Reopen output on write error / device loss (+ resume track) — currently
+   playback stops and the stream stays wedged until app restart.
+2. `snd-aloop` loopback gapless capture test (needs `sudo modprobe snd-aloop`).
+3. Broader .deb builds: Debian 13 (same binary likely), Ubuntu 22.04 /
+   Debian 12 (older container, gtk `v4_6`, `FileChooserNative`).
+4. Skip-on-error in queue; per-band EQ GUI editor; native PipeWire backend;
+   Flatpak (hw access caveats).

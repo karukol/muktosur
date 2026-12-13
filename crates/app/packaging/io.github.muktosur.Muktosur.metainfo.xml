@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.muktosur.Muktosur</id>
+  <launchable type="desktop-id">io.github.muktosur.Muktosur.desktop</launchable>
+  <name>Muktosur</name>
+  <summary>Minimal bit-perfect music player</summary>
+  <description>
+    <p>
+      Muktosur is a minimal, playlist-first music player for Linux in the
+      spirit of DeaDBeeF. It decodes with pure-Rust Symphonia and outputs
+      directly to ALSA hardware for a clean, bit-perfect signal path,
+      with an optional shared-mode (PulseAudio/PipeWire) fallback,
+      ReplayGain, parametric EQ, crossfeed and gapless playback.
+    </p>
+    <p>
+      Playlists are tabs of files (drag-and-drop folders, CUE sheets and
+      M3U8 playlists supported) with no library database in the way.
+    </p>
+  </description>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <categories>
+    <category>Audio</category>
+    <category>Player</category>
+  </categories>
+  <provides>
+    <binary>muktosur</binary>
+  </provides>
+  <developer id="io.github.muktosur">
+    <name>Muktosur Maintainers</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-14">
+      <description>
+        <p>Initial release: bit-perfect ALSA playback, gapless queue,
+        CUE/M3U8 support, ReplayGain, EQ/crossfeed, MPRIS.</p>
+      </description>
+    </release>
+  </releases>
+</component>

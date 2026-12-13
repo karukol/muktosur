@@ -1,0 +1,10 @@
+[package]
+name = "muktosur-core"
+description = "Shared types and DSP primitives for Muktosur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

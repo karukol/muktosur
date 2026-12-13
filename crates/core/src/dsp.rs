@@ -1,0 +1,679 @@
+//! DSP primitives: gain staging, TPDF dithered quantization, ReplayGain
+//! maths, and biquad filters (EQ proper lands in Phase 7; the peaking
+//! biquad is here for its coefficient maths and tests).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+pub fn db_to_gain(db: f64) -> f64 {
+    10f64.powf(db / 20.0)
+}
+
+pub fn gain_to_db(gain: f64) -> f64 {
+    if gain > 0.0 {
+        20.0 * gain.log10()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Linear ReplayGain multiplier for a track: selected gain + preamp,
+/// clamped so the declared peak cannot clip (and to a sane 4× ceiling
+/// against corrupt tags). Returns 1.0 when off or no tag is present.
+pub fn replaygain_linear(
+    track_db: Option<f64>,
+    album_db: Option<f64>,
+    peak: Option<f64>,
+    preamp_db: f64,
+    mode: ReplayGainMode,
+) -> f64 {
+    let selected = match mode {
+        ReplayGainMode::Off => None,
+        ReplayGainMode::Track => track_db.or(album_db),
+        ReplayGainMode::Album => album_db.or(track_db),
+    };
+    let Some(db) = selected else {
+        return 1.0;
+    };
+    let mut gain = db_to_gain(preamp_db + db);
+    if let Some(p) = peak {
+        if p > 0.0 {
+            gain = gain.min(1.0 / p);
+        }
+    }
+    gain.clamp(0.0, 4.0)
+}
+
+/// One xorshift64* step, returned as a float in [0, 1).
+fn rand01(state: &mut u64) -> f64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((v >> 40) as f64) / ((1u64 << 24) as f64)
+}
+
+/// Quantize f64 samples in [-1, 1] to left-justified i32 at
+/// `target_bits`, applying a per-frame gain ramp (start→end linear),
+/// a whole-chunk peak limiter, and TPDF dither (±1 LSB).
+pub fn quantize_f64(
+    input: &[f64],
+    channels: usize,
+    gain_start: f64,
+    gain_end: f64,
+    target_bits: u16,
+    rng_state: &mut u64,
+    out: &mut Vec<i32>,
+) {
+    out.clear();
+    if input.is_empty() || channels == 0 {
+        return;
+    }
+    let frames = input.len() / channels;
+    if frames == 0 {
+        return;
+    }
+    let gain_at = |f: usize| -> f64 {
+        if frames > 1 {
+            let t = f as f64 / (frames - 1) as f64;
+            gain_start + (gain_end - gain_start) * t
+        } else {
+            gain_end
+        }
+    };
+    let mut peak = 0.0f64;
+    for f in 0..frames {
+        let gain = gain_at(f);
+        for c in 0..channels {
+            peak = peak.max((input[f * channels + c] * gain).abs());
+        }
+    }
+    let scale = if peak > 1.0 { 1.0 / peak } else { 1.0 };
+    let bits = if target_bits == 0 {
+        32
+    } else {
+        target_bits.clamp(1, 32)
+    };
+    let levels = 2f64.powi(bits as i32 - 1);
+    let shift = 32 - bits;
+    out.reserve(frames * channels);
+    for f in 0..frames {
+        let gain = gain_at(f) * scale;
+        for c in 0..channels {
+            let v = input[f * channels + c] * gain;
+            let dither = rand01(rng_state) + rand01(rng_state) - 1.0;
+            let mut q = (v * levels + dither).round();
+            q = q.clamp(-levels, levels - 1.0);
+            out.push(((q as i64) << shift) as i32);
+        }
+    }
+}
+
+/// Apply a per-frame gain ramp (start→end linear, in linear gain) to
+/// canonical i32 samples, limit peaks to full scale, and quantize back
+/// to left-justified i32 at `target_bits` with TPDF dither (±1 LSB).
+/// `scratch` holds f64 intermediates (caller-owned, reused).
+/// Only whole frames of `input` are processed.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_gain_dither(
+    input: &[i32],
+    channels: usize,
+    gain_start: f64,
+    gain_end: f64,
+    target_bits: u16,
+    rng_state: &mut u64,
+    scratch: &mut Vec<f64>,
+    out: &mut Vec<i32>,
+) {
+    if input.is_empty() || channels == 0 {
+        out.clear();
+        return;
+    }
+    let frames = input.len() / channels;
+    scratch.clear();
+    scratch.reserve(frames * channels);
+    for &s in &input[..frames * channels] {
+        scratch.push(s as f64 / 2147483648.0);
+    }
+    quantize_f64(
+        scratch,
+        channels,
+        gain_start,
+        gain_end,
+        target_bits,
+        rng_state,
+        out,
+    );
+}
+
+/// RBJ peaking biquad (Phase 7 EQ builds on this).
+#[derive(Clone, Copy, Debug)]
+pub struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl Biquad {
+    fn from_coeffs(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    pub fn low_shelf(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = db_to_gain(gain_db / 2.0);
+        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let alpha = w.sin() / (2.0 * q);
+        let cos_w = w.cos();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        Self::from_coeffs(
+            a * ((a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w),
+            a * ((a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha),
+            (a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos_w),
+            (a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha,
+        )
+    }
+
+    pub fn high_shelf(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = db_to_gain(gain_db / 2.0);
+        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let alpha = w.sin() / (2.0 * q);
+        let cos_w = w.cos();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        Self::from_coeffs(
+            a * ((a + 1.0) + (a - 1.0) * cos_w + two_sqrt_a_alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w),
+            a * ((a + 1.0) + (a - 1.0) * cos_w - two_sqrt_a_alpha),
+            (a + 1.0) - (a - 1.0) * cos_w + two_sqrt_a_alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos_w),
+            (a + 1.0) - (a - 1.0) * cos_w - two_sqrt_a_alpha,
+        )
+    }
+
+    pub fn low_pass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let alpha = w.sin() / (2.0 * q);
+        let cos_w = w.cos();
+        Self::from_coeffs(
+            (1.0 - cos_w) / 2.0,
+            1.0 - cos_w,
+            (1.0 - cos_w) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        )
+    }
+
+    pub fn high_pass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
+        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let alpha = w.sin() / (2.0 * q);
+        let cos_w = w.cos();
+        Self::from_coeffs(
+            (1.0 + cos_w) / 2.0,
+            -(1.0 + cos_w),
+            (1.0 + cos_w) / 2.0,
+            1.0 + alpha,
+            -2.0 * cos_w,
+            1.0 - alpha,
+        )
+    }
+
+    pub fn peaking(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = db_to_gain(gain_db / 2.0);
+        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let alpha = w.sin() / (2.0 * q);
+        let cos_w = w.cos();
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w;
+        let a2 = 1.0 - alpha / a;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EqBandKind {
+    Peaking,
+    LowShelf,
+    HighShelf,
+    LowPass,
+    HighPass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EqBand {
+    pub kind: EqBandKind,
+    pub freq_hz: f64,
+    pub q: f64,
+    pub gain_db: f64,
+}
+
+impl EqBand {
+    pub fn peaking(freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        Self {
+            kind: EqBandKind::Peaking,
+            freq_hz,
+            q,
+            gain_db,
+        }
+    }
+
+    fn biquad(&self, sample_rate: f64) -> Biquad {
+        match self.kind {
+            EqBandKind::Peaking => Biquad::peaking(sample_rate, self.freq_hz, self.q, self.gain_db),
+            EqBandKind::LowShelf => {
+                Biquad::low_shelf(sample_rate, self.freq_hz, self.q, self.gain_db)
+            }
+            EqBandKind::HighShelf => {
+                Biquad::high_shelf(sample_rate, self.freq_hz, self.q, self.gain_db)
+            }
+            EqBandKind::LowPass => Biquad::low_pass(sample_rate, self.freq_hz, self.q),
+            EqBandKind::HighPass => Biquad::high_pass(sample_rate, self.freq_hz, self.q),
+        }
+    }
+}
+
+/// Stateful multi-channel parametric EQ (independent state per channel).
+#[derive(Clone, Debug)]
+pub struct ParametricEq {
+    /// [channel][band]
+    states: Vec<Vec<Biquad>>,
+}
+
+impl ParametricEq {
+    pub fn new(sample_rate: f64, bands: &[EqBand], channels: usize) -> Self {
+        let channels = channels.max(1);
+        let states = (0..channels)
+            .map(|_| bands.iter().map(|b| b.biquad(sample_rate)).collect())
+            .collect();
+        Self { states }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.states.iter().all(|c| c.is_empty())
+    }
+
+    pub fn process(&mut self, samples: &mut [f64], channels: usize) {
+        if channels == 0 || self.is_empty() {
+            return;
+        }
+        let frames = samples.len() / channels;
+        for f in 0..frames {
+            for c in 0..channels {
+                let idx = f * channels + c;
+                let mut v = samples[idx];
+                if let Some(channel_states) = self.states.get_mut(c) {
+                    for b in channel_states.iter_mut() {
+                        v = b.process(v);
+                    }
+                }
+                samples[idx] = v;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CrossfeedConfig {
+    /// Feed reduction in dB (e.g. -6 for the classic Bauer setting).
+    pub feed_db: f64,
+    pub cutoff_hz: f64,
+}
+
+impl CrossfeedConfig {
+    pub const fn medium() -> Self {
+        Self {
+            feed_db: -6.0,
+            cutoff_hz: 700.0,
+        }
+    }
+}
+
+/// Bauer-style stereo crossfeed: each channel gets a low-passed,
+/// attenuated copy of the other (one-pole filters).
+#[derive(Clone, Copy, Debug)]
+pub struct Crossfeed {
+    lp_l: f64,
+    lp_r: f64,
+    alpha: f64,
+    feed: f64,
+}
+
+impl Crossfeed {
+    pub fn new(sample_rate: f64, config: &CrossfeedConfig) -> Self {
+        let alpha = 1.0 - (-2.0 * std::f64::consts::PI * config.cutoff_hz / sample_rate).exp();
+        Self {
+            lp_l: 0.0,
+            lp_r: 0.0,
+            alpha,
+            feed: db_to_gain(config.feed_db),
+        }
+    }
+
+    /// Process interleaved stereo f64 in place. No-op layouts other
+    /// than stereo are the caller's responsibility to avoid.
+    pub fn process_stereo(&mut self, samples: &mut [f64]) {
+        for frame in samples.chunks_exact_mut(2) {
+            let (l, r) = (frame[0], frame[1]);
+            self.lp_r += self.alpha * (r - self.lp_r);
+            self.lp_l += self.alpha * (l - self.lp_l);
+            frame[0] = l + self.feed * self.lp_r;
+            frame[1] = r + self.feed * self.lp_l;
+        }
+    }
+}
+
+/// Parse an AutoEq-style parametric EQ text profile:
+/// `Filter N: ON|OFF PK|HS|LS|LP|HP Fc <f> Hz Gain <g> dB Q <q>`.
+pub fn parse_autoeq(text: &str) -> Result<Vec<EqBand>, String> {
+    let mut bands = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("Filter") {
+            continue;
+        }
+        if line.contains(": OFF") {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let kind = tokens.iter().find_map(|t| match *t {
+            "PK" => Some(EqBandKind::Peaking),
+            "HS" => Some(EqBandKind::HighShelf),
+            "LS" => Some(EqBandKind::LowShelf),
+            "LP" => Some(EqBandKind::LowPass),
+            "HP" => Some(EqBandKind::HighPass),
+            _ => None,
+        });
+        let Some(kind) = kind else { continue };
+        let num_after = |key: &str| -> f64 {
+            tokens
+                .iter()
+                .position(|t| *t == key)
+                .and_then(|i| tokens.get(i + 1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0)
+        };
+        let freq = num_after("Fc");
+        if freq <= 0.0 {
+            continue;
+        }
+        bands.push(EqBand {
+            kind,
+            freq_hz: freq,
+            q: {
+                let q = num_after("Q");
+                if q > 0.0 {
+                    q
+                } else {
+                    std::f64::consts::FRAC_1_SQRT_2
+                }
+            },
+            gain_db: num_after("Gain"),
+        });
+    }
+    if bands.is_empty() {
+        return Err("no EQ filters found in AutoEq profile".to_string());
+    }
+    Ok(bands)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_gain_roundtrip() {
+        assert!((db_to_gain(0.0) - 1.0).abs() < 1e-12);
+        assert!((db_to_gain(6.020599913) - 2.0).abs() < 1e-6);
+        assert!((gain_to_db(2.0) - 6.020599913).abs() < 1e-6);
+    }
+
+    #[test]
+    fn replaygain_clamps_to_peak() {
+        // +6 dB tag but peak 0.9: gain limited to 1/0.9.
+        let g = replaygain_linear(Some(6.0), None, Some(0.9), 0.0, ReplayGainMode::Track);
+        assert!((g - (1.0 / 0.9)).abs() < 1e-12);
+        // Off / missing tag -> unity.
+        assert_eq!(
+            replaygain_linear(Some(-6.0), None, None, 0.0, ReplayGainMode::Off),
+            1.0
+        );
+        assert_eq!(
+            replaygain_linear(None, None, None, 0.0, ReplayGainMode::Album),
+            1.0
+        );
+        // Album falls back to track gain and vice versa.
+        let g = replaygain_linear(None, Some(-6.020599913), None, 0.0, ReplayGainMode::Track);
+        assert!((g - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gain_dither_unity_32bit_is_near_exact() {
+        let input: Vec<i32> = (0..1000).map(|i| i * 123_456 - 50_000_000).collect();
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        let mut rng = 0x1234_5678_9ABC_DEF0;
+        apply_gain_dither(&input, 1, 1.0, 1.0, 32, &mut rng, &mut scratch, &mut out);
+        assert_eq!(out.len(), input.len());
+        for (a, b) in input.iter().zip(out.iter()) {
+            assert!((a - b).abs() <= 1, "32-bit unity within 1 LSB: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn gain_dither_half_at_16bit() {
+        let input: Vec<i32> = vec![1_000_000_000i32; 64];
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        let mut rng = 42;
+        apply_gain_dither(&input, 1, 0.5, 0.5, 16, &mut rng, &mut scratch, &mut out);
+        // Expected ≈ 0.5 * (1e9 / 2^31) * 32768 << 16, within a few LSB16.
+        let expected = 0.5 * (1e9 / 2147483648.0) * 32768.0 * 65536.0;
+        for v in &out {
+            assert!(
+                (*v as f64 - expected).abs() < 4.0 * 65536.0,
+                "half-scale quantized value {v} vs expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn limiter_scales_peaks_to_full_scale() {
+        // +12 dB on a 0.5 FS sine peak would clip; limiter must prevent.
+        let n = 256;
+        let input: Vec<i32> = (0..n)
+            .map(|i| {
+                let s = (i as f64 / n as f64 * std::f64::consts::TAU).sin() * 0.5;
+                (s * 2147483648.0) as i32
+            })
+            .collect();
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        let mut rng = 7;
+        apply_gain_dither(
+            &input,
+            1,
+            db_to_gain(12.0),
+            db_to_gain(12.0),
+            32,
+            &mut rng,
+            &mut scratch,
+            &mut out,
+        );
+        let peak = out.iter().map(|v| (*v as i64).abs()).max().unwrap_or(0);
+        // Negative full scale legitimately reaches -2^31 (i32::MIN).
+        assert!(peak <= 2_147_483_648i64, "limited peak {peak}");
+        assert!(
+            peak > (i32::MAX / 2) as i64,
+            "limiter should use the range, peak {peak}"
+        );
+    }
+
+    #[test]
+    fn peaking_biquad_dc_unity_and_center_gain() {
+        let mut dc = Biquad::peaking(48_000.0, 1000.0, 1.0, 6.0);
+        let mut y = 0.0;
+        for _ in 0..10_000 {
+            y = dc.process(1.0);
+        }
+        assert!((y - 1.0).abs() < 1e-6, "DC gain should be unity, got {y}");
+
+        let mut bp = Biquad::peaking(48_000.0, 1000.0, 1.0, 6.020599913);
+        let mut peak = 0.0f64;
+        for i in 0..48_000 {
+            let x = (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin();
+            let y = bp.process(x);
+            if i >= 47_000 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(
+            (peak - 2.0).abs() < 0.05,
+            "center-frequency gain ≈2×, got {peak}"
+        );
+    }
+
+    #[test]
+    fn shelf_gains_at_band_edges() {
+        // Low shelf: DC settles to the shelf gain.
+        let mut ls = Biquad::low_shelf(
+            48_000.0,
+            200.0,
+            std::f64::consts::FRAC_1_SQRT_2,
+            6.020599913,
+        );
+        let mut y = 0.0;
+        for _ in 0..20_000 {
+            y = ls.process(1.0);
+        }
+        assert!((y - 2.0).abs() < 0.01, "low-shelf DC gain ≈2, got {y}");
+
+        // High shelf: far above the corner approaches the shelf gain.
+        let mut hs = Biquad::high_shelf(
+            48_000.0,
+            8000.0,
+            std::f64::consts::FRAC_1_SQRT_2,
+            6.020599913,
+        );
+        let mut peak = 0.0f64;
+        for i in 0..48_000 {
+            let x = (2.0 * std::f64::consts::PI * 20_000.0 * i as f64 / 48_000.0).sin();
+            let y = hs.process(x);
+            if i >= 47_000 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(
+            (peak - 2.0).abs() < 0.1,
+            "high-shelf HF gain ≈2, got {peak}"
+        );
+    }
+
+    #[test]
+    fn parametric_eq_channels_are_independent() {
+        let mut eq = ParametricEq::new(48_000.0, &[EqBand::peaking(1000.0, 1.0, 6.020599913)], 2);
+        let mut left_peak = 0.0f64;
+        let mut right_peak = 0.0f64;
+        for i in 0..48_000 {
+            let x = (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin();
+            let mut frame = [x, 0.0];
+            eq.process(&mut frame, 2);
+            if i >= 47_000 {
+                left_peak = left_peak.max(frame[0].abs());
+                right_peak = right_peak.max(frame[1].abs());
+            }
+        }
+        assert!(
+            (left_peak - 2.0).abs() < 0.05,
+            "L boosted ≈2, got {left_peak}"
+        );
+        assert_eq!(right_peak, 0.0, "silent channel must stay silent");
+    }
+
+    #[test]
+    fn crossfeed_moves_lowpassed_opposite_channel() {
+        let mut cf = Crossfeed::new(48_000.0, &CrossfeedConfig::medium());
+        let (mut l_peak, mut r_peak) = (0.0f64, 0.0f64);
+        for i in 0..48_000 {
+            let x = (2.0 * std::f64::consts::PI * 100.0 * i as f64 / 48_000.0).sin();
+            let mut frame = [x, 0.0];
+            cf.process_stereo(&mut frame);
+            if i >= 47_000 {
+                l_peak = l_peak.max(frame[0].abs());
+                r_peak = r_peak.max(frame[1].abs());
+            }
+        }
+        // 100 Hz is well inside the 700 Hz lowpass: R ≈ feed·LP(100Hz)·1 ≈ 0.5.
+        assert!(
+            (0.4..0.55).contains(&r_peak),
+            "crossfed R peak ≈0.5, got {r_peak}"
+        );
+        assert!((l_peak - 1.0).abs() < 0.05, "L stays ≈1, got {l_peak}");
+    }
+
+    #[test]
+    fn parses_autoeq_profile() {
+        let text = "ParametricEQ\n\
+            Filter 1: ON PK Fc 105 Hz Gain 4.0 dB Q 1.41\n\
+            Filter 2: OFF LP Fc 10000 Hz Q 0.707\n\
+            Filter 3: ON HS Fc 8000 Hz Gain -3.5 dB Q 0.717\n";
+        let bands = parse_autoeq(text).unwrap();
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].kind, EqBandKind::Peaking);
+        assert_eq!(bands[0].freq_hz, 105.0);
+        assert_eq!(bands[0].gain_db, 4.0);
+        assert_eq!(bands[0].q, 1.41);
+        assert_eq!(bands[1].kind, EqBandKind::HighShelf);
+        assert_eq!(bands[1].gain_db, -3.5);
+    }
+}

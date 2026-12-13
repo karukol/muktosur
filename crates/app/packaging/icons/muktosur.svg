@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2c3b57"/>
+      <stop offset="0.55" stop-color="#1c2436"/>
+      <stop offset="1" stop-color="#121722"/>
+    </linearGradient>
+    <radialGradient id="disc" cx="0.36" cy="0.30" r="0.95">
+      <stop offset="0" stop-color="#20242f"/>
+      <stop offset="0.55" stop-color="#0c0e13"/>
+      <stop offset="1" stop-color="#05060a"/>
+    </radialGradient>
+    <radialGradient id="label" cx="0.38" cy="0.32" r="0.85">
+      <stop offset="0" stop-color="#47d6c8"/>
+      <stop offset="0.62" stop-color="#20a79e"/>
+      <stop offset="1" stop-color="#14707e"/>
+    </radialGradient>
+    <clipPath id="tile">
+      <rect x="12" y="12" width="488" height="488" rx="108"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <rect x="12" y="12" width="488" height="488" rx="108" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+
+    <!-- Vinyl disc -->
+    <circle cx="256" cy="256" r="168" fill="url(#disc)" stroke="#46536b" stroke-width="3"/>
+    <g fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="3">
+      <circle cx="256" cy="256" r="150"/>
+      <circle cx="256" cy="256" r="138"/>
+      <circle cx="256" cy="256" r="126"/>
+      <circle cx="256" cy="256" r="114"/>
+      <circle cx="256" cy="256" r="102"/>
+    </g>
+    <path d="M137 201 A131 131 0 0 1 290 130" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="10" stroke-linecap="round"/>
+
+    <!-- Centre label -->
+    <circle cx="256" cy="256" r="60" fill="url(#label)"/>
+    <circle cx="256" cy="256" r="47" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="2"/>
+
+    <!-- Spindle hole (behind the play glyph) -->
+    <circle cx="256" cy="256" r="12" fill="#11151f" stroke="#e6eef7" stroke-width="3"/>
+
+    <!-- Play button -->
+    <polygon points="234,218 302,261 234,304" fill="#000000" opacity="0.22"/>
+    <polygon points="234,213 302,256 234,299" fill="#ffffff"/>
+  </g>
+</svg>
