@@ -345,3 +345,19 @@ and `cargo run -p muktosur-app --features gui --bin spike_gtk_columns`.
   (teal accent, rounded controls/sliders/tabs, muted status bar).
   Verified by live screenshot + MPRIS playback on the installed
   binary. 41 tests, clippy clean.
+- Icon-only header actions (`document-open`/`folder-open`/
+  `preferences-system`/`document-save` + volume glyph, labels as
+  tooltips); window controls kept as native distinct circles.
+- Bugfix: first double-click on a playlist row did nothing — the
+  100 ms tick force-reselected the playing row whenever the user's
+  selection differed, swallowing row activation between the two
+  clicks. Selection now follows the engine track only on change.
+- Bugfix: MP3 tags were entirely missing (Symphonia 0.6.1's MP3
+  demuxer emits no metadata revisions, so Album/Artist/RG/APIC were
+  empty). Added a self-contained ID3v2 (2.2/2.3/2.4) + ID3v1 parser
+  in `decode.rs` feeding `read_metadata`, `read_cover_art`, and the
+  `StreamInfo` ReplayGain merge; 4 new unit tests.
+- UI polish round 2: accent-tinted selected rows, flat tab-close
+  buttons, tabular-nums time/duration (duration right-aligned),
+  ellipsized row labels, now-playing/status separators, pill
+  scrollbars. 45 tests, clippy clean.

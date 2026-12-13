@@ -29,18 +29,34 @@ use crate::track_object::{format_time, TrackData, TrackObject};
 const CSS: &str = r#"
 @define-color accent #14b8a6;
 headerbar { border-bottom: 1px solid alpha(currentColor, 0.12); }
-button { border-radius: 10px; padding: 6px 12px; }
-button.suggested-action { background: @accent; color: #ffffff; border-radius: 12px; padding: 7px 16px; }
+button { border-radius: 9px; padding: 5px 10px; }
+button.suggested-action { background: @accent; color: #ffffff; border-radius: 11px; padding: 6px 14px; }
 button.suggested-action:hover { background: shade(@accent, 0.9); }
-entry, searchentry { border-radius: 10px; }
-.nowplaying-title { font-weight: 700; font-size: 1.05em; }
-.nowplaying-artist { opacity: 0.65; font-size: 0.92em; }
-.nowplaying-cover { border-radius: 10px; }
-.statusbar { opacity: 0.75; font-size: 0.85em; }
-scale trough { border-radius: 999px; min-height: 5px; }
-scale slider { min-width: 15px; min-height: 15px; border-radius: 999px; }
-notebook > header tab { border-radius: 8px 8px 0 0; padding: 6px 12px; margin: 2px 2px 0 2px; }
+/* Window controls keep native compact circles so the minimize /
+   maximize / restore glyphs stay visually distinct. */
+windowcontrols button { padding: 0; min-width: 28px; min-height: 28px; border-radius: 999px; }
+entry, searchentry { border-radius: 9px; }
+.nowplaying-strip { border-bottom: 1px solid alpha(currentColor, 0.08); padding-bottom: 8px; }
+.nowplaying-title { font-weight: 700; font-size: 1.02em; }
+.nowplaying-artist { opacity: 0.65; font-size: 0.9em; }
+.nowplaying-cover { border-radius: 9px; }
+.time-label { font-variant-numeric: tabular-nums; }
+.statusbar { opacity: 0.75; font-size: 0.85em; border-top: 1px solid alpha(currentColor, 0.08); padding-top: 4px; }
+scale trough { border-radius: 999px; min-height: 4px; }
+scale slider { min-width: 13px; min-height: 13px; border-radius: 999px; }
+notebook > header tab { border-radius: 8px 8px 0 0; padding: 4px 10px; margin: 2px 2px 0 2px; }
 notebook > header tab:checked { background: alpha(currentColor, 0.08); }
+/* Tab close buttons: flat ghosts instead of boxed mini-buttons. */
+notebook > header tab button { background: transparent; border: none; box-shadow: none; padding: 1px 5px; min-width: 10px; min-height: 10px; border-radius: 6px; }
+notebook > header tab button:hover { background: alpha(currentColor, 0.14); }
+/* Playlist rows: accent-tinted selection, subtle hover. */
+columnview row:hover { background: alpha(currentColor, 0.05); }
+columnview row:selected { background: alpha(@accent, 0.16); }
+columnview row:selected:focus { background: alpha(@accent, 0.22); }
+/* Column headers: quieter, semibold. */
+columnview > headerbar button { font-weight: 600; opacity: 0.8; }
+/* Slim pill scrollbars. */
+scrollbar slider { border-radius: 999px; min-width: 8px; min-height: 8px; }
 "#;
 
 struct DualFactory {
@@ -395,10 +411,16 @@ fn column_sorter(property: &'static str) -> CustomSorter {
 
 fn label_factory(property: &'static str) -> SignalListItemFactory {
     let factory = SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
         let label = Label::new(None);
-        label.set_xalign(0.0);
+        if property == "duration-text" {
+            label.set_xalign(1.0);
+            label.add_css_class("time-label");
+        } else {
+            label.set_xalign(0.0);
+        }
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         item.set_child(Some(&label));
     });
     factory.connect_bind(move |_, item| {
@@ -824,13 +846,20 @@ impl App {
                                 match gtk4::gdk::Texture::from_bytes(&gtk4::glib::Bytes::from(
                                     &bytes,
                                 )) {
-                                    Ok(tex) => self.cover_pic.set_paintable(Some(&tex)),
+                                    Ok(tex) => {
+                                        self.cover_pic.set_visible(true);
+                                        self.cover_pic.set_paintable(Some(&tex));
+                                    }
                                     Err(_) => {
-                                        self.cover_pic.set_paintable(None::<&gtk4::gdk::Texture>)
+                                        self.cover_pic.set_paintable(None::<&gtk4::gdk::Texture>);
+                                        self.cover_pic.set_visible(false);
                                     }
                                 }
                             }
-                            None => self.cover_pic.set_paintable(None::<&gtk4::gdk::Texture>),
+                            None => {
+                                self.cover_pic.set_paintable(None::<&gtk4::gdk::Texture>);
+                                self.cover_pic.set_visible(false);
+                            }
                         }
                     }
                 }
@@ -899,50 +928,40 @@ impl App {
                 }
             }
 
-            // Selection + MPRIS metadata follow the audible track;
-            // retry while the async loader has not landed the row yet.
+            // Selection + MPRIS metadata follow the audible track on
+            // track *change* only. Retrying while the async loader has
+            // not landed the row yet is fine (meta stays unsent), but
+            // never override the user's selection afterwards: fighting
+            // a click selection between the two halves of a double-click
+            // swallowed row activation (first double-click did nothing).
             if let Some(i) = cur_idx {
                 let meta_sent = self.mpris_index == cur_idx;
-                let row_matches = match &track_obj {
-                    Some(t) => {
-                        let pl = &self.playlists[self.active_idx()];
-                        let sel = pl.selection.selected();
-                        pl.filter_model
-                            .item(sel)
-                            .and_downcast::<TrackObject>()
-                            .map(|o| o.path() == t.path())
-                            .unwrap_or(false)
-                    }
-                    None => false,
-                };
-                if !meta_sent || !row_matches {
+                if !meta_sent {
                     self.select_current_row(i);
-                    if !meta_sent {
-                        if let Some(t) = &track_obj {
-                            self.cover_gen += 1;
-                            let gen = self.cover_gen;
-                            let tx = self.load_tx.clone();
-                            let cover_path = PathBuf::from(t.path());
-                            std::thread::spawn(move || {
-                                let data = load_cover_bytes(&cover_path);
-                                let _ = tx.send(LoadMsg::Cover {
-                                    generation: gen,
-                                    data,
-                                });
+                    if let Some(t) = &track_obj {
+                        self.cover_gen += 1;
+                        let gen = self.cover_gen;
+                        let tx = self.load_tx.clone();
+                        let cover_path = PathBuf::from(t.path());
+                        std::thread::spawn(move || {
+                            let data = load_cover_bytes(&cover_path);
+                            let _ = tx.send(LoadMsg::Cover {
+                                generation: gen,
+                                data,
                             });
-                            if let Some(m) = &self.mpris {
-                                m.set_metadata(
-                                    &t.title(),
-                                    &t.artist(),
-                                    &t.album(),
-                                    t.duration_frames(),
-                                    t.sample_rate(),
-                                    &t.path(),
-                                );
-                                m.seeked(pos_rel, rate);
-                            }
-                            self.mpris_index = cur_idx;
+                        });
+                        if let Some(m) = &self.mpris {
+                            m.set_metadata(
+                                &t.title(),
+                                &t.artist(),
+                                &t.album(),
+                                t.duration_frames(),
+                                t.sample_rate(),
+                                &t.path(),
+                            );
+                            m.seeked(pos_rel, rate);
                         }
+                        self.mpris_index = cur_idx;
                     }
                 }
             }
@@ -1360,8 +1379,10 @@ fn build(app: &Application) {
 
     // Header bar: open/folder left, centered transport, search+settings right.
     let header = gtk4::HeaderBar::new();
-    let open_btn = Button::with_label("Open…");
-    let folder_btn = Button::with_label("Folder…");
+    let open_btn = Button::from_icon_name("document-open-symbolic");
+    open_btn.set_tooltip_text(Some("Open files… (Ctrl+O)"));
+    let folder_btn = Button::from_icon_name("folder-open-symbolic");
+    folder_btn.set_tooltip_text(Some("Open folder…"));
     header.pack_start(&open_btn);
     header.pack_start(&folder_btn);
 
@@ -1384,7 +1405,8 @@ fn build(app: &Application) {
     let search_entry = SearchEntry::new();
     search_entry.set_placeholder_text(Some("Filter playlist…"));
     search_entry.set_size_request(190, -1);
-    let settings_btn = Button::with_label("Settings");
+    let settings_btn = Button::from_icon_name("preferences-system-symbolic");
+    settings_btn.set_tooltip_text(Some("Settings"));
     header.pack_end(&settings_btn);
     header.pack_end(&search_entry);
     window.set_titlebar(Some(&header));
@@ -1397,8 +1419,10 @@ fn build(app: &Application) {
 
     // Now-playing strip: cover, title/artist + seek, time, volume, export.
     let strip = GtkBox::new(Orientation::Horizontal, 12);
+    strip.add_css_class("nowplaying-strip");
     let cover_pic = gtk4::Picture::new();
-    cover_pic.set_size_request(56, 56);
+    cover_pic.set_size_request(48, 48);
+    cover_pic.set_visible(false);
     cover_pic.set_can_shrink(true);
     cover_pic.set_content_fit(gtk4::ContentFit::Contain);
     cover_pic.add_css_class("nowplaying-cover");
@@ -1426,18 +1450,22 @@ fn build(app: &Application) {
     strip_mid.append(&seek_scale);
 
     let time_label = Label::new(Some("0:00 / 0:00"));
-    let vol_label = Label::new(Some("Volume"));
-    vol_label.add_css_class("nowplaying-artist");
+    time_label.add_css_class("time-label");
+    let vol_icon = gtk4::Image::from_icon_name("audio-volume-high-symbolic");
+    vol_icon.set_icon_size(gtk4::IconSize::Normal);
+    vol_icon.add_css_class("nowplaying-artist");
+    vol_icon.set_tooltip_text(Some("Volume"));
     let volume_adj = Adjustment::new(config.volume_db, -40.0, 12.0, 0.5, 0.0, 0.0);
     let volume_scale = Scale::new(Orientation::Horizontal, Some(&volume_adj));
     volume_scale.set_draw_value(false);
     volume_scale.set_size_request(140, -1);
-    let export_btn = Button::with_label("Export m3u8…");
+    let export_btn = Button::from_icon_name("document-save-symbolic");
+    export_btn.set_tooltip_text(Some("Export playlist as m3u8…"));
 
     strip.append(&cover_pic);
     strip.append(&strip_mid);
     strip.append(&time_label);
-    strip.append(&vol_label);
+    strip.append(&vol_icon);
     strip.append(&volume_scale);
     strip.append(&export_btn);
     vbox.append(&strip);

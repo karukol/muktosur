@@ -58,6 +58,25 @@ impl SymphoniaDecoder {
         let file: Box<dyn MediaSource + Send> = Box::new(File::open(path)?);
         let ext = path.extension().and_then(|e| e.to_str());
         let mut decoder = Self::open_source(file, ext)?;
+        // MP3 ReplayGain lives in ID3 TXXX frames, which Symphonia's
+        // MP3 demuxer does not surface; fill any gaps from the tags.
+        if decoder.info.replaygain_track_db.is_none()
+            || decoder.info.replaygain_album_db.is_none()
+            || decoder.info.replaygain_peak.is_none()
+        {
+            if let Ok(mut f) = File::open(path) {
+                let id3 = parse_id3(&mut f);
+                if decoder.info.replaygain_track_db.is_none() {
+                    decoder.info.replaygain_track_db = id3.rg_track_db;
+                }
+                if decoder.info.replaygain_album_db.is_none() {
+                    decoder.info.replaygain_album_db = id3.rg_album_db;
+                }
+                if decoder.info.replaygain_peak.is_none() {
+                    decoder.info.replaygain_peak = id3.rg_peak;
+                }
+            }
+        }
         // AAC-in-MP4 priming/padding trim (Symphonia's MP4 demuxer parses
         // `elst` and discards it; `iTunSMPB` is unread — see PLAN.md).
         if matches!(ext, Some("m4a" | "mp4" | "m4b" | "M4A" | "MP4")) {
@@ -325,13 +344,36 @@ pub fn read_cover_art(path: &Path) -> Result<Option<CoverArt>> {
             }));
         }
     }
+    // MP3 covers live in ID3 APIC frames (invisible to Symphonia).
+    if let Ok(mut f) = File::open(path) {
+        if let Some(cover) = parse_id3(&mut f).cover {
+            return Ok(Some(cover));
+        }
+    }
     Ok(None)
 }
 
 /// Read display tags + stream info without decoding audio.
 pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
     let mut decoder = SymphoniaDecoder::open(path)?;
-    Ok(decoder.track_metadata())
+    let mut meta = decoder.track_metadata();
+    // Symphonia's MP3 demuxer exposes no ID3 metadata; fill any gaps
+    // from the ID3v2/v1 tags directly (no-op for untagged formats).
+    if meta.title.is_none() || meta.artist.is_none() || meta.album.is_none() {
+        if let Ok(mut f) = File::open(path) {
+            let id3 = parse_id3(&mut f);
+            if meta.title.is_none() {
+                meta.title = id3.title;
+            }
+            if meta.artist.is_none() {
+                meta.artist = id3.artist;
+            }
+            if meta.album.is_none() {
+                meta.album = id3.album;
+            }
+        }
+    }
+    Ok(meta)
 }
 
 /// Decode an entire file, counting frames (Phase 0 probe tool).
@@ -715,6 +757,275 @@ fn ts_to_frames(ts: Timestamp, time_base: TimeBase, sample_rate: u32) -> u64 {
     u64::try_from(frames).unwrap_or(0)
 }
 
+/// Tags parsed from an ID3v2 header, with an ID3v1 trailer fallback.
+/// Symphonia's MP3 demuxer produces no metadata revisions at all, so
+/// MP3 display tags, ReplayGain (TXXX) and APIC covers come from here.
+#[derive(Debug, Default, Clone)]
+struct Id3Tags {
+    title: Option<String>,
+    artist: Option<String>,
+    album_artist: Option<String>,
+    album: Option<String>,
+    cover: Option<CoverArt>,
+    cover_pic_type: u8,
+    rg_track_db: Option<f64>,
+    rg_album_db: Option<f64>,
+    rg_peak: Option<f64>,
+}
+
+fn id3_synchsafe(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .fold(0usize, |acc, &b| (acc << 7) | (b & 0x7f) as usize)
+}
+
+fn id3_decode_text(encoding: u8, bytes: &[u8]) -> String {
+    match encoding {
+        0 => bytes.iter().map(|&b| b as char).collect(),
+        1 => {
+            // UTF-16 with BOM; without a BOM, big-endian per spec.
+            let (le, rest) = match bytes {
+                [0xff, 0xfe, rest @ ..] => (true, rest),
+                [0xfe, 0xff, rest @ ..] => (false, rest),
+                _ => (false, bytes),
+            };
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|c| {
+                    if le {
+                        u16::from_le_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        2 => {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn id3_clean_text(s: &str) -> Option<String> {
+    let first = s.split('\0').next().unwrap_or("");
+    let trimmed = first.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn parse_id3_number(s: &str) -> Option<f64> {
+    s.trim()
+        .to_ascii_lowercase()
+        .trim_end_matches("db")
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn id3_deunsync(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        if data[i] == 0xff && i + 1 < data.len() && data[i + 1] == 0x00 {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_apic(payload: &[u8]) -> Option<(u8, CoverArt)> {
+    let encoding = *payload.first()?;
+    let rest = &payload[1..];
+    let mime_end = rest.iter().position(|&b| b == 0)?;
+    let mime = String::from_utf8_lossy(&rest[..mime_end]).into_owned();
+    let rest = &rest[mime_end + 1..];
+    let pic_type = *rest.first()?;
+    let rest = &rest[1..];
+    // Description is terminated in the text encoding (single NUL for
+    // latin1/UTF-8, double NUL aligned to code units for UTF-16).
+    let data_start = if encoding == 1 || encoding == 2 {
+        let mut i = 0;
+        let mut found = None;
+        while i + 1 < rest.len() {
+            if rest[i] == 0 && rest[i + 1] == 0 {
+                found = Some(i + 2);
+                break;
+            }
+            i += 2;
+        }
+        found?
+    } else {
+        let p = rest.iter().position(|&b| b == 0)?;
+        p + 1
+    };
+    let data = &rest[data_start..];
+    if data.is_empty() {
+        return None;
+    }
+    Some((
+        pic_type,
+        CoverArt {
+            mime: if mime.is_empty() {
+                "image/jpeg".to_string()
+            } else {
+                mime
+            },
+            data: data.to_vec(),
+        },
+    ))
+}
+
+fn apply_id3_frame(id: &str, payload: &[u8], tags: &mut Id3Tags) {
+    if payload.is_empty() {
+        return;
+    }
+    let text = |payload: &[u8]| id3_decode_text(payload[0], &payload[1..]);
+    match id {
+        "TIT2" | "TT2" if tags.title.is_none() => tags.title = id3_clean_text(&text(payload)),
+        "TPE1" | "TP1" if tags.artist.is_none() => tags.artist = id3_clean_text(&text(payload)),
+        "TPE2" | "TP2" if tags.album_artist.is_none() => {
+            tags.album_artist = id3_clean_text(&text(payload))
+        }
+        "TALB" | "TAL" if tags.album.is_none() => tags.album = id3_clean_text(&text(payload)),
+        "TXXX" => {
+            let s = text(payload);
+            if let Some((desc, value)) = s.split_once('\0') {
+                let value = value.split('\0').next().unwrap_or("");
+                match desc.trim().to_ascii_lowercase().as_str() {
+                    "replaygain_track_gain" => tags.rg_track_db = parse_id3_number(value),
+                    "replaygain_album_gain" => tags.rg_album_db = parse_id3_number(value),
+                    "replaygain_track_peak" | "replaygain_album_peak" if tags.rg_peak.is_none() => {
+                        tags.rg_peak = parse_id3_number(value)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "APIC" => {
+            if let Some((pic_type, cover)) = parse_apic(payload) {
+                // Prefer the first front-cover (type 3) image.
+                if tags.cover.is_none() || (pic_type == 3 && tags.cover_pic_type != 3) {
+                    tags.cover = Some(cover);
+                    tags.cover_pic_type = pic_type;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_id3_frames(version: u8, body: &[u8], tags: &mut Id3Tags) {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        if body[pos] == 0 {
+            break; // padding
+        }
+        let (id, size, header_len) = if version == 2 {
+            if pos + 6 > body.len() {
+                break;
+            }
+            let id = String::from_utf8_lossy(&body[pos..pos + 3]).into_owned();
+            let size = ((body[pos + 3] as usize) << 16)
+                | ((body[pos + 4] as usize) << 8)
+                | body[pos + 5] as usize;
+            (id, size, 6)
+        } else if version >= 4 {
+            if pos + 10 > body.len() {
+                break;
+            }
+            let id = String::from_utf8_lossy(&body[pos..pos + 4]).into_owned();
+            let size = id3_synchsafe(&body[pos + 4..pos + 8]);
+            (id, size, 10)
+        } else {
+            if pos + 10 > body.len() {
+                break;
+            }
+            let id = String::from_utf8_lossy(&body[pos..pos + 4]).into_owned();
+            let size = u32::from_be_bytes(body[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            (id, size, 10)
+        };
+        let start = pos + header_len;
+        if start > body.len() {
+            break;
+        }
+        let end = start.saturating_add(size).min(body.len());
+        apply_id3_frame(&id, &body[start..end], tags);
+        pos = start.saturating_add(size);
+        if pos > body.len() {
+            break;
+        }
+    }
+}
+
+fn parse_id3<R: Read + Seek>(reader: &mut R) -> Id3Tags {
+    let mut tags = Id3Tags::default();
+    if reader.seek(SeekFrom::Start(0)).is_ok() {
+        let mut header = [0u8; 10];
+        if reader.read_exact(&mut header).is_ok() && &header[0..3] == b"ID3" {
+            let version = header[3];
+            let flags = header[5];
+            let tag_size = id3_synchsafe(&header[6..10]);
+            let mut body = vec![0u8; tag_size];
+            if reader.read_exact(&mut body).is_ok() {
+                if flags & 0x80 != 0 {
+                    body = id3_deunsync(&body);
+                }
+                let mut pos = 0usize;
+                if flags & 0x40 != 0 && body.len() >= 4 {
+                    // Extended header precedes the frames.
+                    pos = if version >= 4 {
+                        id3_synchsafe(&body[0..4])
+                    } else {
+                        4 + u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize
+                    };
+                }
+                if pos < body.len() {
+                    parse_id3_frames(version, &body[pos..], &mut tags);
+                }
+            }
+        }
+    }
+    if tags.artist.is_none() {
+        tags.artist = tags.album_artist.take();
+    }
+    // ID3v1 trailer fallback for any text field still missing.
+    if tags.title.is_none() || tags.artist.is_none() || tags.album.is_none() {
+        if let Ok(len) = reader.seek(SeekFrom::End(0)) {
+            if len >= 128 {
+                let mut trailer = [0u8; 128];
+                if reader.seek(SeekFrom::End(-128)).is_ok()
+                    && reader.read_exact(&mut trailer).is_ok()
+                    && &trailer[0..3] == b"TAG"
+                {
+                    let field = |slice: &[u8]| -> Option<String> {
+                        let s: String = slice.iter().map(|&b| b as char).collect();
+                        let s = s.trim_end_matches(['\0', ' ']).trim();
+                        (!s.is_empty()).then(|| s.to_string())
+                    };
+                    if tags.title.is_none() {
+                        tags.title = field(&trailer[3..33]);
+                    }
+                    if tags.artist.is_none() {
+                        tags.artist = field(&trailer[33..63]);
+                    }
+                    if tags.album.is_none() {
+                        tags.album = field(&trailer[63..93]);
+                    }
+                }
+            }
+        }
+    }
+    tags
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +1216,99 @@ mod tests {
         }
         let expected: Vec<i32> = samples[5..15].iter().map(|s| (*s as i32) << 16).collect();
         assert_eq!(collected, expected);
+    }
+
+    fn id3_frame_v23(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn id3_tag_v23(frames: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = frames.concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ID3");
+        out.extend_from_slice(&[3, 0, 0]);
+        // Synchsafe size.
+        let size = body.len() as u32;
+        out.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn id3v23_text_and_replaygain() {
+        let mut frames = Vec::new();
+        frames.push(id3_frame_v23(b"TIT2", &[3, b'S', b'o', b'n', b'g']));
+        frames.push(id3_frame_v23(
+            b"TPE2",
+            &[3, b'A', b'l', b'b', b'u', b'm', b' ', b'A', b'r', b't'],
+        ));
+        frames.push(id3_frame_v23(
+            b"TALB",
+            &[3, b'M', b'y', b' ', b'A', b'l', b'b', b'u', b'm'],
+        ));
+        let mut txxx = vec![3u8];
+        txxx.extend_from_slice(b"REPLAYGAIN_TRACK_GAIN\0-3.25 dB");
+        frames.push(id3_frame_v23(b"TXXX", &txxx));
+        let mut apic = vec![3u8];
+        apic.extend_from_slice(b"image/png\0");
+        apic.push(3); // front cover
+        apic.push(0); // empty description
+        apic.extend_from_slice(&[0x89, b'P', b'N', b'G']);
+        frames.push(id3_frame_v23(b"APIC", &apic));
+
+        let bytes = id3_tag_v23(&frames);
+        let tags = parse_id3(&mut Cursor::new(bytes));
+        assert_eq!(tags.title.as_deref(), Some("Song"));
+        assert_eq!(tags.artist.as_deref(), Some("Album Art"));
+        assert_eq!(tags.album.as_deref(), Some("My Album"));
+        assert_eq!(tags.rg_track_db, Some(-3.25));
+        let cover = tags.cover.expect("APIC cover");
+        assert_eq!(cover.mime, "image/png");
+        assert_eq!(cover.data, vec![0x89, b'P', b'N', b'G']);
+    }
+
+    #[test]
+    fn id3v23_utf16le_text() {
+        // UTF-16LE with BOM for "Björk".
+        let mut payload = vec![1u8, 0xff, 0xfe];
+        for u in "Björk".encode_utf16() {
+            payload.extend_from_slice(&u.to_le_bytes());
+        }
+        let bytes = id3_tag_v23(&[id3_frame_v23(b"TPE1", &payload)]);
+        let tags = parse_id3(&mut Cursor::new(bytes));
+        assert_eq!(tags.artist.as_deref(), Some("Björk"));
+    }
+
+    #[test]
+    fn id3v1_fallback() {
+        let mut bytes = vec![0xff, 0xfb, 0x90, 0x00]; // fake MPEG frame start
+        let mut trailer = vec![0u8; 128];
+        trailer[0..3].copy_from_slice(b"TAG");
+        let put = |dst: &mut [u8], s: &[u8]| dst[..s.len()].copy_from_slice(s);
+        put(&mut trailer[3..33], b"Old Title");
+        put(&mut trailer[33..63], b"Old Artist");
+        put(&mut trailer[63..93], b"Old Album");
+        bytes.extend_from_slice(&trailer);
+        let tags = parse_id3(&mut Cursor::new(bytes));
+        assert_eq!(tags.title.as_deref(), Some("Old Title"));
+        assert_eq!(tags.artist.as_deref(), Some("Old Artist"));
+        assert_eq!(tags.album.as_deref(), Some("Old Album"));
+    }
+
+    #[test]
+    fn id3_no_tags_is_empty() {
+        let tags = parse_id3(&mut Cursor::new(vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3]));
+        assert!(tags.title.is_none() && tags.artist.is_none() && tags.album.is_none());
+        assert!(tags.cover.is_none());
     }
 }
