@@ -357,6 +357,9 @@ and `cargo run -p muktosur-app --features gui --bin spike_gtk_columns`.
   empty). Added a self-contained ID3v2 (2.2/2.3/2.4) + ID3v1 parser
   in `decode.rs` feeding `read_metadata`, `read_cover_art`, and the
   `StreamInfo` ReplayGain merge; 4 new unit tests.
+- Follow-scroll guard: `select_current_row` no longer selects or
+  scrolls when the target row is already the user's selection
+  (double-click play), so the view is never yanked after a click.
 - UI polish round 2: accent-tinted selected rows, flat tab-close
   buttons, tabular-nums time/duration (duration right-aligned),
   ellipsized row labels, now-playing/status separators, pill

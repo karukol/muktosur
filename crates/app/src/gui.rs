@@ -996,8 +996,13 @@ impl App {
         for i in 0..pl.filter_model.n_items() {
             if let Some(obj) = pl.filter_model.item(i).and_downcast::<TrackObject>() {
                 if obj.path() == target.path() {
-                    pl.selection.select_item(i, true);
-                    pl.view.scroll_to(i, None, ListScrollFlags::SELECT, None);
+                    // If the user already selected this row (e.g. just
+                    // double-clicked it), leave selection and scroll
+                    // position untouched — never yank the view.
+                    if pl.selection.selected() != i {
+                        pl.selection.select_item(i, true);
+                        pl.view.scroll_to(i, None, ListScrollFlags::SELECT, None);
+                    }
                     return;
                 }
             }
