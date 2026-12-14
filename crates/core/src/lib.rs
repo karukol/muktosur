@@ -47,6 +47,7 @@ impl SampleFormat {
             0 => &[
                 SampleFormat::S32Le,
                 SampleFormat::S24_3Le,
+                SampleFormat::S24Le,
                 SampleFormat::S16Le,
             ],
             1..=16 => &[

@@ -129,16 +129,52 @@ impl ReserveInterface {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcquireError {
+    /// Current D-Bus holder has equal or higher priority and explicitly
+    /// refused `RequestRelease`.
+    Refused(String),
+    /// Reservation service is unavailable or timed out while waiting for a
+    /// lower-priority holder to release.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(msg) | Self::Unavailable(msg) => f.write_str(msg),
+        }
+    }
+}
+
 pub struct DeviceReservation {
+    card: u32,
     // Held for its lifetime: dropping the connection releases the name.
     _conn: zbus::Connection,
-    _released: Arc<AtomicBool>,
+    released: Arc<AtomicBool>,
 }
 
 impl DeviceReservation {
-    fn acquire(device: &str) -> std::result::Result<Self, String> {
-        let card = card_index_from_hw(device)
-            .ok_or_else(|| format!("cannot determine ALSA card index for {device}"))?;
+    pub fn card_index(&self) -> u32 {
+        self.card
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.released.load(Ordering::SeqCst)
+    }
+
+    pub fn released_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.released)
+    }
+
+    pub fn acquire(device: &str) -> std::result::Result<Self, String> {
+        Self::acquire_detailed(device).map_err(|e| e.to_string())
+    }
+
+    pub fn acquire_detailed(device: &str) -> std::result::Result<Self, AcquireError> {
+        let card = card_index_from_hw(device).ok_or_else(|| {
+            AcquireError::Unavailable(format!("cannot determine ALSA card index for {device}"))
+        })?;
         let name = format!("org.freedesktop.ReserveDevice1.Audio{card}");
         let path = format!("/org/freedesktop/ReserveDevice1/Audio{card}");
         let released = Arc::new(AtomicBool::new(false));
@@ -153,7 +189,7 @@ impl DeviceReservation {
                 )
                 .build()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| AcquireError::Unavailable(e.to_string()))?;
             // Queue for the name first (no DO_NOT_QUEUE): the protocol
             // guarantees the next owner is the queued contender when
             // the holder releases, so the sound server cannot win the
@@ -165,8 +201,9 @@ impl DeviceReservation {
                 Ok(zbus::fdo::RequestNameReply::PrimaryOwner)
             ) {
                 return Ok(Self {
+                    card,
                     _conn: conn,
-                    _released: released,
+                    released,
                 });
             }
             // Held by the sound server (with DO_NOT_QUEUE zbus reports
@@ -176,9 +213,11 @@ impl DeviceReservation {
             let conn2 = conn.clone();
             let name2 = name.clone();
             let path2 = path.clone();
+            let refused = Arc::new(AtomicBool::new(false));
+            let refused2 = Arc::clone(&refused);
             std::thread::spawn(move || {
                 zbus::block_on(async move {
-                    let _ = conn2
+                    if let Ok(reply) = conn2
                         .call_method(
                             Some(name2.as_str()),
                             path2.as_str(),
@@ -186,7 +225,12 @@ impl DeviceReservation {
                             "RequestRelease",
                             &RESERVE_PRIORITY,
                         )
-                        .await;
+                        .await
+                    {
+                        if let Ok(false) = reply.body().deserialize::<bool>() {
+                            refused2.store(true, Ordering::SeqCst);
+                        }
+                    }
                 });
             });
             // WirePlumber can take a few seconds to suspend the device,
@@ -194,28 +238,36 @@ impl DeviceReservation {
             // device is idle/suspended acquisition can be slower; the
             // caller then continues without the reservation and either
             // opens the free device or falls back to shared output.)
+            // If the current holder explicitly refuses RequestRelease, stop
+            // polling right away instead of burning the full 8 s budget.
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
+                if refused.load(Ordering::SeqCst) {
+                    return Err(AcquireError::Refused(format!(
+                        "{name} held by higher-priority application (RequestRelease refused)"
+                    )));
+                }
                 match conn.request_name_with_flags(name.as_str(), flags).await {
                     Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {
                         return Ok(Self {
+                            card,
                             _conn: conn,
-                            _released: released,
+                            released,
                         });
                     }
                     Ok(_) => {
                         if Instant::now() >= deadline {
-                            return Err(format!(
+                            return Err(AcquireError::Unavailable(format!(
                                 "timed out waiting for {name} (held by sound server)"
-                            ));
+                            )));
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     Err(e) => {
                         if Instant::now() >= deadline {
-                            return Err(format!(
+                            return Err(AcquireError::Unavailable(format!(
                                 "timed out waiting for {name} (held by sound server): {e}"
-                            ));
+                            )));
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
@@ -228,18 +280,24 @@ impl DeviceReservation {
 fn parse_card_index(cards_text: &str, card_id: &str) -> Option<u32> {
     for line in cards_text.lines() {
         let mut parts = line.split_whitespace();
-        let idx_str = parts.next()?;
+        let Some(idx_str) = parts.next() else {
+            continue;
+        };
         let Ok(idx) = idx_str.parse::<u32>() else {
             continue;
         };
-        if line.contains(&format!("[{card_id}")) {
-            return Some(idx);
+        if let Some(rest) = line.split('[').nth(1) {
+            if let Some(id) = rest.split(']').next() {
+                if id.trim() == card_id {
+                    return Some(idx);
+                }
+            }
         }
     }
     None
 }
 
-fn card_index_from_hw(device: &str) -> Option<u32> {
+pub fn card_index_from_hw(device: &str) -> Option<u32> {
     let caps = device.strip_prefix("hw:")?;
     let card_part = caps.split(',').next()?;
     let id = match card_part.strip_prefix("CARD=") {
@@ -264,15 +322,16 @@ pub struct AlsaOutput {
     scratch_i16: Vec<i16>,
     scratch_i32: Vec<i32>,
     scratch_bytes: Vec<u8>,
+    released_flag: Option<Arc<AtomicBool>>,
     // Declared after `pcm` so the device is closed before the
     // reservation is released (drop order = declaration order).
     _reservation: Option<DeviceReservation>,
 }
 
 impl AlsaOutput {
-    /// Open `device` (e.g. `hw:CARD=DAC,DEV=0`) for `info`'s stream.
+    /// Open `device` (e.g. `hw:CARD=DAC,DEV=0`) for `info`'s stream,
+    /// acquiring an exclusive `ReserveDevice1` reservation if `hw:`.
     pub fn open(device: &str, info: StreamInfo) -> Result<Self> {
-        // Exclusive hw: access needs the sound server to yield the card.
         let reservation = if device.starts_with("hw:") {
             match DeviceReservation::acquire(device) {
                 Ok(r) => Some(r),
@@ -287,6 +346,27 @@ impl AlsaOutput {
         } else {
             None
         };
+        let flag = reservation.as_ref().map(|r| r.released_flag());
+        Self::open_inner(device, info, reservation, flag)
+    }
+
+    /// Open `device` reusing a caller-owned `DeviceReservation` so format
+    /// changes on the same card do not release and re-acquire D-Bus ownership.
+    pub fn open_with_reservation(
+        device: &str,
+        info: StreamInfo,
+        reservation: Option<&DeviceReservation>,
+    ) -> Result<Self> {
+        let flag = reservation.map(|r| r.released_flag());
+        Self::open_inner(device, info, None, flag)
+    }
+
+    fn open_inner(
+        device: &str,
+        info: StreamInfo,
+        reservation: Option<DeviceReservation>,
+        released_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
         let mut attempts: Vec<String> = Vec::new();
         // Pass 1: exact source rate. Pass 2: nearest device rate (the
         // engine resamples to it — see ResamplerWrapper in engine.rs).
@@ -310,6 +390,7 @@ impl AlsaOutput {
                             scratch_i16: Vec::new(),
                             scratch_i32: Vec::new(),
                             scratch_bytes: Vec::new(),
+                            released_flag,
                             _reservation: reservation,
                         });
                     }
@@ -350,6 +431,12 @@ impl AlsaOutput {
     pub fn format(&self) -> SampleFormat {
         self.format
     }
+
+    fn released(&self) -> bool {
+        self.released_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
 }
 
 /// Write all of `buf` through `io`, handling partial writes (`writei`
@@ -361,11 +448,17 @@ fn write_all<T: Copy>(
     buf: &[T],
     elems_per_frame: usize,
     device: &str,
+    released: Option<&AtomicBool>,
 ) -> Result<()> {
     let mut offset = 0usize;
     let mut recoveries = 0u32;
     let mut stalls = 0u32;
     while offset < buf.len() {
+        if released.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err(boxed(format!(
+                "ALSA device {device} released to higher-priority requester"
+            )));
+        }
         match io.writei(&buf[offset..]) {
             Ok(0) => {
                 stalls += 1;
@@ -397,10 +490,17 @@ fn write_all<T: Copy>(
 
 impl Output for AlsaOutput {
     fn write_interleaved_i32(&mut self, samples: &[i32]) -> Result<()> {
+        if self.released() {
+            return Err(boxed(format!(
+                "ALSA device {} released to higher-priority requester",
+                self.device
+            )));
+        }
         if samples.is_empty() {
             return Ok(());
         }
         let channels = self.channels.max(1) as usize;
+        let released = self.released_flag.as_deref();
         let result: Result<()> = match self.format {
             SampleFormat::S16Le => {
                 self.scratch_i16.resize(samples.len(), 0);
@@ -408,7 +508,14 @@ impl Output for AlsaOutput {
                     *dst = (*src >> 16) as i16;
                 }
                 let io = self.pcm.io_i16().map_err(boxed)?;
-                write_all(&io, &self.pcm, &self.scratch_i16, channels, &self.device)
+                write_all(
+                    &io,
+                    &self.pcm,
+                    &self.scratch_i16,
+                    channels,
+                    &self.device,
+                    released,
+                )
             }
             SampleFormat::S24Le => {
                 self.scratch_i32.resize(samples.len(), 0);
@@ -416,11 +523,18 @@ impl Output for AlsaOutput {
                     *dst = *src >> 8;
                 }
                 let io = self.pcm.io_i32_s24().map_err(boxed)?;
-                write_all(&io, &self.pcm, &self.scratch_i32, channels, &self.device)
+                write_all(
+                    &io,
+                    &self.pcm,
+                    &self.scratch_i32,
+                    channels,
+                    &self.device,
+                    released,
+                )
             }
             SampleFormat::S32Le => {
                 let io = self.pcm.io_i32().map_err(boxed)?;
-                write_all(&io, &self.pcm, samples, channels, &self.device)
+                write_all(&io, &self.pcm, samples, channels, &self.device, released)
             }
             SampleFormat::S24_3Le => {
                 let needed = samples.len() * self.format.bytes_per_sample();
@@ -434,6 +548,7 @@ impl Output for AlsaOutput {
                     &self.scratch_bytes,
                     channels * 3,
                     &self.device,
+                    released,
                 )
             }
         };
@@ -461,12 +576,23 @@ impl Output for AlsaOutput {
     fn is_bit_perfect(&self) -> bool {
         self.device.starts_with("hw:")
     }
+
+    fn is_released(&self) -> bool {
+        self.released()
+    }
 }
 
 impl Drop for AlsaOutput {
     fn drop(&mut self) {
-        // Play out whatever is buffered instead of cutting the tail.
-        let _ = self.pcm.drain();
+        if self.released() {
+            // Higher-priority requester already received `true` from
+            // RequestRelease; drop buffered playback immediately instead of
+            // stalling up to ~100 ms in `pcm.drain()`.
+            let _ = self.pcm.drop();
+        } else {
+            // Play out whatever is buffered instead of cutting the tail.
+            let _ = self.pcm.drain();
+        }
     }
 }
 
@@ -479,6 +605,7 @@ mod tests {
         let text = " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0xd5228000 irq 135\n 1 [DAC            ]: USB-Audio - DAC\n                      CM108 at usb-1\n";
         assert_eq!(parse_card_index(text, "PCH"), Some(0));
         assert_eq!(parse_card_index(text, "DAC"), Some(1));
+        assert_eq!(parse_card_index(text, "DA"), None);
         assert_eq!(parse_card_index(text, "NOPE"), None);
     }
 
@@ -488,5 +615,20 @@ mod tests {
         assert_eq!(card_index_from_hw("hw:2,1"), Some(2));
         assert_eq!(card_index_from_hw("default"), None);
         assert_eq!(card_index_from_hw("hw:CARD=NOPE,DEV=0"), None);
+    }
+
+    #[test]
+    fn reserve_interface_accepts_strictly_higher_priority_only() {
+        let released = Arc::new(AtomicBool::new(false));
+        let iface = ReserveInterface {
+            priority: RESERVE_PRIORITY,
+            released: Arc::clone(&released),
+        };
+        assert!(!iface.request_release(RESERVE_PRIORITY - 1));
+        assert!(!released.load(Ordering::SeqCst));
+        assert!(!iface.request_release(RESERVE_PRIORITY));
+        assert!(!released.load(Ordering::SeqCst));
+        assert!(iface.request_release(RESERVE_PRIORITY + 1));
+        assert!(released.load(Ordering::SeqCst));
     }
 }

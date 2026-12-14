@@ -364,3 +364,35 @@ and `cargo run -p muktosur-app --features gui --bin spike_gtk_columns`.
   buttons, tabular-nums time/duration (duration right-aligned),
   ellipsized row labels, now-playing/status separators, pill
   scrollbars. 45 tests, clippy clean.
+
+### Review fixes, `snd-aloop` capture & mid-playback `RequestRelease` (2026-12-14)
+
+- Engine & DSP hardening (`engine.rs`, `dsp.rs`, `lib.rs`): fixed gapless
+  format-change drain synchronization, deferred boundary metadata/ReplayGain
+  until crossing the frame marker, kept resampler target rates and CUE/gapless
+  timelines aligned on source frames, added `last_error` surfacing, output
+  write-error auto-reopen/recovery (`reset_output` on failure so Restart
+  recovers cleanly), and Nyquist frequency clamping in RBJ `Biquad` filters.
+- GUI, desktop & MPRIS (`gui.rs`, `mpris.rs`): implemented `HANDLES_OPEN` /
+  `connect_open` for passing paths from file managers/CLI, matched playing rows
+  by `TrackObject` identity across live sorting/filtering, preserved active
+  `playing_playlist_id` across tab reorder/close, hot-swapped `Player` on
+  Settings apply, synced `ColumnView` sort order with engine playback queue,
+  deduped CUE entries against audio files, fixed MPRIS URI percent-encoding,
+  CUE-aware seek clamping, and clean quit.
+- Metadata, decoders & library (`decode.rs`, `library.rs`): added UTF-8 safe
+  `percent_decode`, bounded ID3v2 parsing (32 MiB cap + v2.4 unsynchronization
+  / data-length-indicator flags), and fast metadata-only `read_metadata` with
+  MP4/Opus trimmed durations.
+- Reservation, Pulse & mid-playback `RequestRelease` (`output.rs`,
+  `output_alsa.rs`, `output_pulse.rs`, `engine.rs`, `gui.rs`, `player_cli.rs`):
+  reused `DeviceReservation` across format changes, replaced Pulse buffer vector
+  reallocations with bounded recycling, added `Output::is_released` + immediate
+  `pcm.drop()` on released `AlsaOutput`, fast-fail `AcquireError::Refused` when
+  `RequestRelease(200)` returns `false`, shared `DualOutputFactory`, and
+  transparent mid-playback / while-paused release & resume fallback in `Player`.
+- Added `crates/audio/tests/aloop_gapless.rs` (`snd_aloop_bit_perfect_gapless_capture`,
+  `#[ignore]`, verified bit-identical across 96,000 frames over `snd-aloop`).
+- Verified: 58 default workspace tests + 2 ignored tests (`cover_art_from_flac_with_attached_picture`,
+  `snd_aloop_bit_perfect_gapless_capture`) pass, `clippy --all-targets -D warnings` clean,
+  and `.deb` rebuilt (`target/debian/muktosur_0.1.0-1_amd64.deb`).

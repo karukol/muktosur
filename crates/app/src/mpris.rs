@@ -5,7 +5,8 @@
 //! Callbacks drive the engine through a `Weak<Player>`; the GTK thread
 //! pushes state changes back through a tokio mpsc command channel.
 
-use std::sync::Weak;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use mpris_server::{Metadata, PlaybackStatus, Player as MprisPlayer, Time};
 use muktosur_audio::engine::{Player, PlayerState};
@@ -33,6 +34,20 @@ enum MprisCommand {
 
 pub struct MprisHandle {
     tx: tokio::sync::mpsc::Sender<MprisCommand>,
+    cue_start: Arc<AtomicU64>,
+}
+
+fn path_to_file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for &b in path.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn toggle_play(p: &Player) {
@@ -51,8 +66,16 @@ fn position_to_frames(p: &Player, micros: i64) -> u64 {
     (micros.saturating_mul(rate) / 1_000_000).max(0) as u64
 }
 
+fn with_engine(slot: &Arc<Mutex<Weak<Player>>>, f: impl FnOnce(&Player)) {
+    if let Some(p) = slot.lock().ok().and_then(|g| g.upgrade()) {
+        f(&p);
+    }
+}
+
 impl MprisHandle {
-    pub fn spawn(engine: Weak<Player>) -> Option<Self> {
+    pub fn spawn(engine: Arc<Mutex<Weak<Player>>>) -> Option<Self> {
+        let cue_start = Arc::new(AtomicU64::new(0));
+        let cue_start_thread = Arc::clone(&cue_start);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -82,89 +105,91 @@ impl MprisHandle {
                 {
                     let w = engine.clone();
                     player.connect_play(move |_| {
-                        if let Some(p) = w.upgrade() {
-                            toggle_play(&p);
-                        }
+                        with_engine(&w, toggle_play);
                     });
                 }
                 {
                     let w = engine.clone();
                     player.connect_pause(move |_| {
-                        if let Some(p) = w.upgrade() {
-                            p.pause();
-                        }
+                        with_engine(&w, |p| p.pause());
                     });
                 }
                 {
                     let w = engine.clone();
                     player.connect_play_pause(move |_| {
-                        if let Some(p) = w.upgrade() {
-                            toggle_play(&p);
-                        }
+                        with_engine(&w, toggle_play);
                     });
                 }
                 {
                     let w = engine.clone();
                     player.connect_stop(move |_| {
-                        if let Some(p) = w.upgrade() {
-                            p.stop();
-                        }
+                        with_engine(&w, |p| p.stop());
                     });
                 }
                 {
                     let w = engine.clone();
                     player.connect_next(move |_| {
-                        if let Some(p) = w.upgrade() {
-                            p.next();
-                        }
+                        with_engine(&w, |p| p.next());
                     });
                 }
                 {
                     let w = engine.clone();
                     player.connect_previous(move |_| {
-                        if let Some(p) = w.upgrade() {
-                            p.prev();
-                        }
+                        with_engine(&w, |p| p.prev());
                     });
                 }
                 {
                     let w = engine.clone();
+                    let cs = Arc::clone(&cue_start_thread);
                     player.connect_seek(move |_, offset: Time| {
-                        if let Some(p) = w.upgrade() {
+                        with_engine(&w, |p| {
                             let rate = p
                                 .current_info()
                                 .map(|i| i.sample_rate as i64)
                                 .unwrap_or(48_000);
+                            let min_frame = cs.load(Ordering::SeqCst) as i64;
                             let cur = p.position_frames() as i64;
                             let target = cur + offset.as_micros().saturating_mul(rate) / 1_000_000;
-                            p.seek(target.max(0) as u64);
-                        }
+                            p.seek(target.max(min_frame) as u64);
+                        });
                     });
                 }
                 {
                     let w = engine.clone();
+                    let cs = Arc::clone(&cue_start_thread);
                     player.connect_set_position(move |_, _track_id, pos: Time| {
-                        if let Some(p) = w.upgrade() {
-                            let target = position_to_frames(&p, pos.as_micros());
+                        with_engine(&w, |p| {
+                            let base = cs.load(Ordering::SeqCst);
+                            let target = base + position_to_frames(p, pos.as_micros());
                             p.seek(target);
-                        }
+                        });
                     });
                 }
                 {
                     let w = engine.clone();
                     player.connect_set_volume(move |_, volume: f64| {
-                        if let Some(p) = w.upgrade() {
+                        with_engine(&w, |p| {
                             let db = if volume > 0.0 {
                                 20.0 * volume.log10()
                             } else {
                                 -60.0
                             };
                             p.set_volume_db(db.clamp(-60.0, 12.0));
-                        }
+                        });
                     });
                 }
                 player.connect_quit(|_| {
-                    gtk4::glib::MainContext::default().invoke(|| std::process::exit(0));
+                    gtk4::glib::MainContext::default().invoke(|| {
+                        use gtk4::prelude::*;
+                        if let Some(app) = gtk4::gio::Application::default()
+                            .and_then(|a| a.downcast::<gtk4::Application>().ok())
+                        {
+                            for win in app.windows() {
+                                win.close();
+                            }
+                            app.quit();
+                        }
+                    });
                 });
 
                 let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<MprisCommand>(32);
@@ -203,7 +228,7 @@ impl MprisHandle {
                                             builder = builder.length(Time::from_micros(micros));
                                         }
                                         if !path.is_empty() {
-                                            builder = builder.url(format!("file://{path}"));
+                                            builder = builder.url(path_to_file_uri(&path));
                                         }
                                         let _ = player.set_metadata(builder.build()).await;
                                     }
@@ -238,7 +263,7 @@ impl MprisHandle {
                     .await;
             });
         });
-        ready_rx.recv().ok().map(|tx| Self { tx })
+        ready_rx.recv().ok().map(|tx| Self { tx, cue_start })
     }
 
     pub fn set_playback_status(&self, state: PlayerState) {
@@ -250,6 +275,7 @@ impl MprisHandle {
         let _ = self.tx.try_send(MprisCommand::SetStatus(status));
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_metadata(
         &self,
         title: &str,
@@ -258,7 +284,9 @@ impl MprisHandle {
         duration_frames: u64,
         sample_rate: u32,
         path: &str,
+        cue_start: u64,
     ) {
+        self.cue_start.store(cue_start, Ordering::SeqCst);
         let _ = self.tx.try_send(MprisCommand::SetMetadata {
             title: title.to_string(),
             artist: artist.to_string(),
@@ -285,5 +313,18 @@ impl MprisHandle {
 
     pub fn set_volume(&self, volume: f64) {
         let _ = self.tx.try_send(MprisCommand::SetVolume(volume));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_percent_encodes_spaces_and_special_chars() {
+        assert_eq!(
+            path_to_file_uri("/music/01 - My Song #1 (100%).flac"),
+            "file:///music/01%20-%20My%20Song%20%231%20%28100%25%29.flac"
+        );
     }
 }

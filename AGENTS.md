@@ -9,7 +9,7 @@ State: **v0.1.0-1, Phases 0–8 complete, installed on this machine**
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"   # rustup 1.100; NEVER apt cargo (1.75 too old)
-cargo test --workspace --all-features  # 41 tests, clippy clean
+cargo test --workspace --all-features  # 58 unit tests (+2 ignored), clippy clean
 cargo run -p muktosur-app --features gui        # GUI app
 cargo deb -p muktosur-app --features gui        # rebuild .deb (release)
 cargo build -p muktosur-audio --features alsa,pulse,opus,wavpack --bin player_cli
@@ -31,6 +31,7 @@ already installed on Mint 22.3; plain `dpkg -i` suffices.
 | `crates/core/src/dsp.rs` | gain/dither/`quantize_f64`, RG clamp, RBJ biquads, `ParametricEq`, `Crossfeed`, `parse_autoeq` |
 | `crates/audio/src/engine.rs` | `Player`: controller+decode+output threads, epoch flush, DSP staging, `QueueItem{path,start,end}`, rubato `ResamplerWrapper` |
 | `crates/audio/src/decode.rs` | `SymphoniaDecoder` streaming; MP4 trim (elst/iTunSMPB) + Opus preskip trim; `read_metadata`, `read_cover_art`; local registry/probe registration (opus/wavpack) |
+| `crates/audio/src/output.rs` | `Output`/`OutputFactory` traits, `NullOutput`, `FileOutput`, shared `DualOutputFactory` |
 | `crates/audio/src/output_alsa.rs` | hw negotiation (exact→nearest rate+resample), ReserveDevice1 (zbus) |
 | `crates/audio/src/output_pulse.rs` | shared-mode backend, own mainloop thread, bounded channel |
 | `crates/audio/src/library.rs` | CUE + M3U8 parsers/writer |
@@ -81,8 +82,8 @@ app `gui` = gtk4 `v4_14`.
   `Context::new(&ml, name)`, `Stream::new(&mut ctx, …)`, `write_copy`.
 - WirePlumber can lose the analog sink after reservation cycles
   (default becomes `auto_null`, silent). Fix: `systemctl --user restart
-  wireplumber`, then **relaunch the app** (its stream stays wedged on
-  the dead node; Play alone won't reopen it).
+  wireplumber` (mid-stream output errors now trigger one transparent
+  reopen in `OutputSink`, or fallback to Pulse).
 - GUI verification: launch on real `:0` (flashes window ~seconds), drive
   via `gdbus` MPRIS (Play/Pause/Seek/Quit), seed
   `~/.config/muktosur/config.toml` first, delete after. Test fixtures:
@@ -93,10 +94,7 @@ app `gui` = gtk4 `v4_14`.
 
 ## TODO (post-0.1.0, priority order)
 
-1. Reopen output on write error / device loss (+ resume track) — currently
-   playback stops and the stream stays wedged until app restart.
-2. `snd-aloop` loopback gapless capture test (needs `sudo modprobe snd-aloop`).
-3. Broader .deb builds: Debian 13 (same binary likely), Ubuntu 22.04 /
+1. Broader .deb builds: Debian 13 (same binary likely), Ubuntu 22.04 /
    Debian 12 (older container, gtk `v4_6`, `FileChooserNative`).
-4. Skip-on-error in queue; per-band EQ GUI editor; native PipeWire backend;
+2. Skip-on-error in queue; per-band EQ GUI editor; native PipeWire backend;
    Flatpak (hw access caveats).

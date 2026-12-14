@@ -14,62 +14,12 @@ use std::process::ExitCode;
 
 use muktosur_audio::decode::SymphoniaDecoder;
 use muktosur_audio::engine::{Player, PlayerConfig};
-use muktosur_audio::output::{FileOutput, NullOutput, Output, OutputFactory};
+#[cfg(any(feature = "alsa", feature = "pulse"))]
+use muktosur_audio::output::DualOutputFactory;
+use muktosur_audio::output::{FileOutput, NullOutput};
 use muktosur_core::dsp::ReplayGainMode;
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
-
-#[cfg(feature = "alsa")]
-struct DualFactory {
-    device: String,
-    exclusive: bool,
-}
-
-#[cfg(feature = "alsa")]
-impl OutputFactory for DualFactory {
-    fn open(
-        &mut self,
-        info: muktosur_core::StreamInfo,
-    ) -> muktosur_audio::output::Result<Box<dyn Output>> {
-        if self.device == "pulse" || (self.device.starts_with("hw:") && !self.exclusive) {
-            #[cfg(feature = "pulse")]
-            {
-                return Ok(Box::new(muktosur_audio::output_pulse::PulseOutput::open(
-                    info,
-                )?));
-            }
-            #[cfg(not(feature = "pulse"))]
-            {
-                return Err("pulse output needs --features pulse".into());
-            }
-        }
-        match muktosur_audio::output_alsa::AlsaOutput::open(&self.device, info) {
-            Ok(out) => {
-                println!("ALSA negotiated: {}", out.negotiated_description());
-                Ok(Box::new(out))
-            }
-            Err(e) => {
-                if self.device.starts_with("hw:") {
-                    eprintln!(
-                        "ALSA {} failed ({e}); falling back to shared Pulse output",
-                        self.device
-                    );
-                    #[cfg(feature = "pulse")]
-                    {
-                        return Ok(Box::new(muktosur_audio::output_pulse::PulseOutput::open(
-                            info,
-                        )?));
-                    }
-                    #[cfg(not(feature = "pulse"))]
-                    {
-                        return Err(e);
-                    }
-                }
-                Err(e)
-            }
-        }
-    }
-}
 
 fn make_player(
     out_arg: &str,
@@ -84,10 +34,7 @@ fn make_player(
         #[cfg(feature = "pulse")]
         {
             return Ok(Player::with_factory(
-                Box::new(DualFactory {
-                    device: "pulse".to_string(),
-                    exclusive: false,
-                }),
+                Box::new(DualOutputFactory::new("pulse", false)),
                 config,
             ));
         }
@@ -100,10 +47,7 @@ fn make_player(
         #[cfg(feature = "alsa")]
         {
             return Ok(Player::with_factory(
-                Box::new(DualFactory {
-                    device: device.to_string(),
-                    exclusive: true,
-                }),
+                Box::new(DualOutputFactory::new(device, true).with_log_alsa_negotiated(true)),
                 config,
             ));
         }

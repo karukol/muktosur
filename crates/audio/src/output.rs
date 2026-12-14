@@ -29,6 +29,12 @@ pub trait Output: Send {
     fn is_bit_perfect(&self) -> bool {
         false
     }
+    /// True if an underlying device reservation was yielded mid-stream to a
+    /// higher-priority `ReserveDevice1` requester and the device must be
+    /// dropped and reopened via the factory.
+    fn is_released(&self) -> bool {
+        false
+    }
 }
 
 /// Creates fresh outputs when a track's stream format changes
@@ -39,6 +45,167 @@ pub trait OutputFactory: Send {
     /// Take back a retired output (default: drop it). Factory impls may
     /// cache it for reuse when a later track matches its format again.
     fn recycle(&mut self, _out: Box<dyn Output>) {}
+    /// Drop any external device reservation held on behalf of the active
+    /// output (called immediately after dropping a released `Output`).
+    fn release_reservation(&mut self) {}
+    /// Clear any temporary yield state when starting a new explicit playback
+    /// session so exclusive hardware access may be attempted again.
+    fn reset_yield(&mut self) {}
+}
+
+/// Shared ALSA-exclusive -> Pulse-shared fallback factory used by GUI and CLI.
+#[cfg(any(feature = "alsa", feature = "pulse"))]
+pub struct DualOutputFactory {
+    device: String,
+    exclusive: bool,
+    log_alsa_negotiated: bool,
+    #[cfg(feature = "alsa")]
+    reservation: Option<crate::output_alsa::DeviceReservation>,
+    #[cfg(feature = "alsa")]
+    yielded_to_requester: bool,
+}
+
+#[cfg(any(feature = "alsa", feature = "pulse"))]
+impl DualOutputFactory {
+    pub fn new(device: impl Into<String>, exclusive: bool) -> Self {
+        Self {
+            device: device.into(),
+            exclusive,
+            log_alsa_negotiated: false,
+            #[cfg(feature = "alsa")]
+            reservation: None,
+            #[cfg(feature = "alsa")]
+            yielded_to_requester: false,
+        }
+    }
+
+    pub fn with_log_alsa_negotiated(mut self, enable: bool) -> Self {
+        self.log_alsa_negotiated = enable;
+        self
+    }
+
+    fn open_pulse(
+        info: muktosur_core::StreamInfo,
+        fallback_err: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Result<Box<dyn Output>> {
+        #[cfg(feature = "pulse")]
+        {
+            let _ = fallback_err;
+            Ok(Box::new(crate::output_pulse::PulseOutput::open(info)?))
+        }
+        #[cfg(not(feature = "pulse"))]
+        {
+            let _ = info;
+            Err(fallback_err.unwrap_or_else(|| "pulse output needs --features pulse".into()))
+        }
+    }
+}
+
+#[cfg(any(feature = "alsa", feature = "pulse"))]
+impl OutputFactory for DualOutputFactory {
+    fn release_reservation(&mut self) {
+        #[cfg(feature = "alsa")]
+        {
+            if self.reservation.as_ref().is_some_and(|r| r.is_released()) {
+                if !self.yielded_to_requester {
+                    eprintln!(
+                        "muktosur: ALSA {} released to higher-priority requester; \
+                         falling back to shared Pulse output",
+                        self.device
+                    );
+                }
+                self.yielded_to_requester = true;
+            }
+            self.reservation = None;
+        }
+    }
+
+    fn reset_yield(&mut self) {
+        #[cfg(feature = "alsa")]
+        {
+            self.yielded_to_requester = false;
+        }
+    }
+
+    fn open(&mut self, info: muktosur_core::StreamInfo) -> Result<Box<dyn Output>> {
+        // Shared mode requested explicitly, or device is the Pulse API.
+        if self.device == "pulse" || (self.device.starts_with("hw:") && !self.exclusive) {
+            #[cfg(feature = "alsa")]
+            {
+                self.reservation = None;
+            }
+            return Self::open_pulse(info, None);
+        }
+        #[cfg(feature = "alsa")]
+        {
+            use crate::output_alsa::{AcquireError, AlsaOutput, DeviceReservation};
+            if self.reservation.as_ref().is_some_and(|r| r.is_released()) {
+                if !self.yielded_to_requester {
+                    eprintln!(
+                        "muktosur: ALSA {} released to higher-priority requester; \
+                         falling back to shared Pulse output",
+                        self.device
+                    );
+                }
+                self.yielded_to_requester = true;
+                self.reservation = None;
+            }
+            if self.yielded_to_requester {
+                return Self::open_pulse(
+                    info,
+                    Some(
+                        format!(
+                            "ALSA device {} released to higher-priority requester",
+                            self.device
+                        )
+                        .into(),
+                    ),
+                );
+            }
+            if self.device.starts_with("hw:") && self.reservation.is_none() {
+                match DeviceReservation::acquire_detailed(&self.device) {
+                    Ok(r) => self.reservation = Some(r),
+                    Err(AcquireError::Refused(msg)) => {
+                        eprintln!(
+                            "muktosur: {msg}; falling back to shared Pulse output"
+                        );
+                        self.yielded_to_requester = true;
+                        return Self::open_pulse(info, Some(msg.into()));
+                    }
+                    Err(AcquireError::Unavailable(e)) => eprintln!(
+                        "muktosur: device reservation for {} unavailable: {e} (continuing without)",
+                        self.device
+                    ),
+                }
+            }
+            match AlsaOutput::open_with_reservation(&self.device, info, self.reservation.as_ref())
+            {
+                Ok(out) => {
+                    if self.log_alsa_negotiated {
+                        println!("ALSA negotiated: {}", out.negotiated_description());
+                    }
+                    Ok(Box::new(out))
+                }
+                Err(e) => {
+                    if self.device.starts_with("hw:") {
+                        eprintln!(
+                            "muktosur: ALSA {} failed ({e}); falling back to shared Pulse output",
+                            self.device
+                        );
+                        self.reservation = None;
+                        Self::open_pulse(info, Some(e))
+                    } else {
+                        Err(e)
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "alsa"))]
+        {
+            let _ = info;
+            Err("ALSA output needs --features alsa (and libasound2-dev)".into())
+        }
+    }
 }
 
 /// Discards everything, counts frames. For engine tests and benchmarks.

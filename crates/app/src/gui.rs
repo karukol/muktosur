@@ -17,8 +17,7 @@ use gtk4::{
 };
 use muktosur_audio::decode::read_metadata;
 use muktosur_audio::engine::{Player, PlayerConfig, PlayerState};
-use muktosur_audio::output::{Output, OutputFactory};
-use muktosur_audio::output_alsa::AlsaOutput;
+use muktosur_audio::output::DualOutputFactory;
 use muktosur_core::dsp::{CrossfeedConfig, EqBand, EqBandKind, ReplayGainMode};
 use muktosur_core::StreamInfo;
 
@@ -59,38 +58,6 @@ columnview > headerbar button { font-weight: 600; opacity: 0.8; }
 scrollbar slider { border-radius: 999px; min-width: 8px; min-height: 8px; }
 "#;
 
-struct DualFactory {
-    device: String,
-    exclusive: bool,
-}
-
-impl OutputFactory for DualFactory {
-    fn open(&mut self, info: StreamInfo) -> muktosur_audio::output::Result<Box<dyn Output>> {
-        // Shared mode requested explicitly, or device is the Pulse API.
-        if self.device == "pulse" || (self.device.starts_with("hw:") && !self.exclusive) {
-            return Ok(Box::new(muktosur_audio::output_pulse::PulseOutput::open(
-                info,
-            )?));
-        }
-        match AlsaOutput::open(&self.device, info) {
-            Ok(o) => Ok(Box::new(o)),
-            Err(e) => {
-                if self.device.starts_with("hw:") {
-                    eprintln!(
-                        "muktosur: ALSA {} failed ({e}); falling back to shared Pulse output",
-                        self.device
-                    );
-                    Ok(Box::new(muktosur_audio::output_pulse::PulseOutput::open(
-                        info,
-                    )?))
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
-}
-
 fn make_player(config: &Config) -> ArcPlayer {
     let mode = match config.rg_mode.as_str() {
         "track" => ReplayGainMode::Track,
@@ -107,10 +74,10 @@ fn make_player(config: &Config) -> ArcPlayer {
         ..Default::default()
     };
     std::sync::Arc::new(Player::with_factory(
-        Box::new(DualFactory {
-            device: config.output_device.clone(),
-            exclusive: config.exclusive,
-        }),
+        Box::new(DualOutputFactory::new(
+            config.output_device.clone(),
+            config.exclusive,
+        )),
         pc,
     ))
 }
@@ -136,7 +103,7 @@ struct Playlist {
     id: u64,
     store: gtk4::gio::ListStore,
     filter: CustomFilter,
-    _sort_model: SortListModel,
+    sort_model: SortListModel,
     filter_model: FilterListModel,
     selection: SingleSelection,
     view: ColumnView,
@@ -148,6 +115,10 @@ struct App {
     notebook: Notebook,
     playlists: Vec<Playlist>,
     player: Option<ArcPlayer>,
+    player_ref: std::sync::Arc<std::sync::Mutex<std::sync::Weak<Player>>>,
+    playing_playlist_id: Option<u64>,
+    playing_track: Option<TrackObject>,
+    pending_autoplay: Option<(u64, usize)>,
     config: Config,
     play_btn: Button,
     seek_adj: Adjustment,
@@ -189,6 +160,7 @@ fn is_audio_path(path: &Path) -> bool {
                 | "aac"
                 | "aif"
                 | "aiff"
+                | "wv"
                 | "cue"
                 | "m3u"
                 | "m3u8"
@@ -478,6 +450,15 @@ impl App {
             col.set_sorter(Some(&column_sorter(prop)));
             view.append_column(&col);
         }
+        sort_model.set_sorter(view.sorter().as_ref());
+        if let Some(sorter) = view.sorter() {
+            let rc_sort = rc.clone();
+            sorter.connect_changed(move |_, _| {
+                if let Ok(mut app) = rc_sort.try_borrow_mut() {
+                    app.on_playlist_resorted(id);
+                }
+            });
+        }
         let scrolled = ScrolledWindow::builder()
             .child(&view)
             .hexpand(true)
@@ -531,7 +512,7 @@ impl App {
             id,
             store,
             filter,
-            _sort_model: sort_model,
+            sort_model,
             filter_model,
             selection,
             view,
@@ -545,6 +526,15 @@ impl App {
             return;
         }
         if let Some(idx) = self.playlist_index_by_id(id) {
+            if self.playing_playlist_id == Some(id) {
+                self.playing_playlist_id = None;
+                self.playing_track = None;
+                self.mpris_index = None;
+                self.last_index = None;
+                if let Some(p) = &self.player {
+                    p.stop();
+                }
+            }
             self.notebook.remove_page(Some(idx as u32));
             self.playlists.remove(idx);
             if idx < self.config.playlists.len() {
@@ -573,6 +563,22 @@ impl App {
         self.add_paths_to_playlist(idx, expanded);
     }
 
+    fn open_external_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut expanded = Vec::new();
+        for p in paths {
+            expanded.extend(collect_audio_files(&p));
+        }
+        if expanded.is_empty() {
+            return;
+        }
+        let idx = self.active_idx();
+        let pid = self.playlists[idx].id;
+        let start_idx = self.playlists[idx].store.n_items() as usize;
+        self.pending_autoplay = Some((pid, start_idx));
+        self.startup_cued = true;
+        self.add_paths_to_playlist(idx, expanded);
+    }
+
     fn add_paths_to_playlist(&mut self, idx: usize, paths: Vec<PathBuf>) {
         if paths.is_empty() || idx >= self.playlists.len() {
             return;
@@ -595,29 +601,47 @@ impl App {
         let tx = self.load_tx.clone();
         std::thread::spawn(move || {
             let mut covered: std::collections::HashSet<PathBuf> = Default::default();
+            // Pre-scan CUE sheets so their target audio files are covered
+            // regardless of alphabetical ordering in `paths`.
+            let mut cue_sheets = std::collections::HashMap::new();
+            for p in &paths {
+                let is_cue = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("cue"))
+                    .unwrap_or(false);
+                if is_cue {
+                    if let Ok(sheet) = muktosur_audio::library::cue::load_cue(p) {
+                        let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                        for cue_file in &sheet.files {
+                            covered.insert(dir.join(&cue_file.file));
+                        }
+                        cue_sheets.insert(p.clone(), sheet);
+                    }
+                }
+            }
             for p in &paths {
                 let ext = p
                     .extension()
                     .map(|e| e.to_string_lossy().to_lowercase())
                     .unwrap_or_default();
                 if ext == "cue" {
-                    match muktosur_audio::library::cue::load_cue(p) {
-                        Ok(sheet) => {
-                            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-                            for cue_file in &sheet.files {
-                                let audio_path = dir.join(&cue_file.file);
-                                covered.insert(audio_path.clone());
-                                expand_cue_file(
-                                    &tx,
-                                    playlist_id,
-                                    generation,
-                                    &sheet,
-                                    cue_file,
-                                    &audio_path,
-                                );
-                            }
+                    if let Some(sheet) = cue_sheets.get(p) {
+                        let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                        for cue_file in &sheet.files {
+                            let audio_path = dir.join(&cue_file.file);
+                            covered.insert(audio_path.clone());
+                            expand_cue_file(
+                                &tx,
+                                playlist_id,
+                                generation,
+                                sheet,
+                                cue_file,
+                                &audio_path,
+                            );
                         }
-                        Err(e) => eprintln!("muktosur: cue {}: {e}", p.display()),
+                    } else if let Err(e) = muktosur_audio::library::cue::load_cue(p) {
+                        eprintln!("muktosur: cue {}: {e}", p.display());
                     }
                     continue;
                 }
@@ -654,6 +678,43 @@ impl App {
         self.dirty = true;
     }
 
+    fn playing_playlist_idx(&self) -> Option<usize> {
+        self.playing_playlist_id
+            .and_then(|id| self.playlist_index_by_id(id))
+    }
+
+    fn list_index_for_object(
+        model: &impl IsA<gtk4::gio::ListModel>,
+        obj: &TrackObject,
+    ) -> Option<usize> {
+        let target: &glib::Object = obj.upcast_ref();
+        (0..model.n_items())
+            .find(|&i| model.item(i).as_ref() == Some(target))
+            .map(|i| i as usize)
+    }
+
+    fn on_playlist_resorted(&mut self, playlist_id: u64) {
+        if self.playing_playlist_id != Some(playlist_id) {
+            return;
+        }
+        let Some(idx) = self.playlist_index_by_id(playlist_id) else {
+            return;
+        };
+        let Some(playing) = self.playing_track.clone() else {
+            return;
+        };
+        let Some(new_idx) = Self::list_index_for_object(&self.playlists[idx].sort_model, &playing)
+        else {
+            return;
+        };
+        let items = self.store_queue_items(idx);
+        if let Some(p) = &self.player {
+            p.update_queue_items(items, new_idx);
+        }
+        self.mpris_index = Some(new_idx);
+        self.last_index = Some(new_idx);
+    }
+
     fn play_track_at(&mut self, playlist_id: u64, filtered_position: u32) {
         let Some(idx) = self.playlist_index_by_id(playlist_id) else {
             return;
@@ -665,19 +726,19 @@ impl App {
         else {
             return;
         };
-        let target = obj.path();
-        let items = self.store_queue_items(idx);
-        let Some(full_idx) = items
-            .iter()
-            .position(|it| it.path.to_string_lossy().as_ref() == target.as_str())
+        let Some(full_idx) = Self::list_index_for_object(&self.playlists[idx].sort_model, &obj)
         else {
             return;
         };
+        let items = self.store_queue_items(idx);
         self.notebook.set_current_page(Some(idx as u32));
+        self.playing_playlist_id = Some(playlist_id);
+        self.playing_track = Some(obj);
         if let Some(player) = &self.player {
             player.play_queue_items(items, full_idx);
         }
         self.last_index = None;
+        self.mpris_index = None;
     }
 
     fn toggle_play(&mut self) {
@@ -688,7 +749,7 @@ impl App {
             PlayerState::Playing | PlayerState::Seeking => player.pause(),
             PlayerState::Paused => player.resume(),
             PlayerState::Stopped | PlayerState::Ended => {
-                if player.current_index().is_some() {
+                if player.current_index().is_some() && self.playing_playlist_idx().is_some() {
                     player.restart();
                 } else {
                     let idx = self.active_idx();
@@ -698,6 +759,12 @@ impl App {
                             .selected_full_index(idx)
                             .unwrap_or(0)
                             .min(items.len() - 1);
+                        self.playing_playlist_id = Some(self.playlists[idx].id);
+                        self.playing_track = self.playlists[idx]
+                            .sort_model
+                            .item(start as u32)
+                            .and_downcast::<TrackObject>();
+                        self.mpris_index = None;
                         player.play_queue_items(items, start);
                     }
                 }
@@ -706,10 +773,10 @@ impl App {
     }
 
     fn store_queue_items(&self, idx: usize) -> Vec<muktosur_audio::engine::QueueItem> {
-        let store = &self.playlists[idx].store;
+        let model = &self.playlists[idx].sort_model;
         let mut out = Vec::new();
-        for i in 0..store.n_items() {
-            if let Some(o) = store.item(i).and_downcast::<TrackObject>() {
+        for i in 0..model.n_items() {
+            if let Some(o) = model.item(i).and_downcast::<TrackObject>() {
                 out.push(muktosur_audio::engine::QueueItem {
                     path: PathBuf::from(o.path()),
                     start: if o.cue_end() > 0 {
@@ -732,22 +799,13 @@ impl App {
         let pl = &self.playlists[idx];
         let pos = pl.selection.selected();
         let obj = pl.filter_model.item(pos).and_downcast::<TrackObject>()?;
-        let target = obj.path();
-        (0..pl.store.n_items())
-            .find(|&i| {
-                pl.store
-                    .item(i)
-                    .and_downcast::<TrackObject>()
-                    .map(|o| o.path() == target)
-                    .unwrap_or(false)
-            })
-            .map(|i| i as usize)
+        Self::list_index_for_object(&pl.sort_model, &obj)
     }
 
     fn current_track_object(&self, full_index: usize) -> Option<TrackObject> {
-        let idx = self.active_idx();
+        let idx = self.playing_playlist_idx()?;
         self.playlists[idx]
-            .store
+            .sort_model
             .item(full_index as u32)
             .and_downcast::<TrackObject>()
     }
@@ -760,21 +818,26 @@ impl App {
             PlayerState::Seeking => "Seeking",
             PlayerState::Ended => "Ended",
         };
+        if state == PlayerState::Stopped {
+            if let Some(err) = self.player.as_ref().and_then(|p| p.last_error()) {
+                return format!("Stopped • Error: {err}");
+            }
+        }
         let Some(info) = info else {
             return format!("{state_str} • no track loaded");
         };
         let out_rate = self.player.as_ref().map(|p| p.output_rate()).unwrap_or(0);
         let rg_off = self.config.rg_mode == "off";
+        let dsp_off = self.config.volume_db == 0.0
+            && rg_off
+            && self.config.eq_bands.is_empty()
+            && self.config.crossfeed.is_none();
         let hw_path = self
             .player
             .as_ref()
             .map(|p| p.output_is_bit_perfect())
             .unwrap_or(false);
-        let mode = if hw_path
-            && self.config.volume_db == 0.0
-            && rg_off
-            && (out_rate == 0 || out_rate == info.sample_rate)
-        {
+        let mode = if hw_path && dsp_off && (out_rate == 0 || out_rate == info.sample_rate) {
             "bit-perfect"
         } else if out_rate != 0 && out_rate != info.sample_rate {
             "resampled"
@@ -783,7 +846,13 @@ impl App {
         } else {
             "DSP active"
         };
-        let device = if self.config.output_device == "default" {
+        let device = if self.config.output_device == "pulse"
+            || (self.config.output_device.starts_with("hw:") && !self.config.exclusive)
+        {
+            "PulseAudio".to_string()
+        } else if self.config.output_device.starts_with("hw:") && !hw_path {
+            "PulseAudio (fallback)".to_string()
+        } else if self.config.output_device == "default" {
             "ALSA default".to_string()
         } else {
             self.config.output_device.clone()
@@ -810,8 +879,12 @@ impl App {
     }
 
     fn tick(&mut self) {
-        // Drain metadata loader messages.
+        // Drain metadata loader messages (time-bounded to keep GTK responsive).
+        let mut tracks_added = 0usize;
         loop {
+            if tracks_added >= 200 {
+                break;
+            }
             match self.load_rx.try_recv() {
                 Ok(LoadMsg::Track {
                     playlist_id,
@@ -821,16 +894,42 @@ impl App {
                     if let Some(idx) = self.playlist_index_by_id(playlist_id) {
                         if self.playlists[idx].generation == generation {
                             self.playlists[idx].store.append(&TrackObject::new(&data));
+                            tracks_added += 1;
                         }
                     }
                 }
                 Ok(LoadMsg::Done { playlist_id }) => {
                     self.dirty = true;
-                    if !self.startup_cued {
+                    if let Some((pid, start_idx)) = self.pending_autoplay {
+                        if pid == playlist_id {
+                            self.pending_autoplay = None;
+                            if let Some(idx) = self.playlist_index_by_id(pid) {
+                                let items = self.store_queue_items(idx);
+                                if start_idx < items.len() {
+                                    self.playing_playlist_id = Some(pid);
+                                    self.playing_track = self.playlists[idx]
+                                        .sort_model
+                                        .item(start_idx as u32)
+                                        .and_downcast::<TrackObject>();
+                                    self.mpris_index = None;
+                                    self.last_index = None;
+                                    self.startup_cued = true;
+                                    if let Some(p) = &self.player {
+                                        p.play_queue_items(items, start_idx);
+                                    }
+                                }
+                            }
+                        }
+                    } else if !self.startup_cued {
                         let active = self.active_idx();
                         if self.playlists.get(active).map(|p| p.id) == Some(playlist_id) {
                             let items = self.store_queue_items(active);
                             if !items.is_empty() {
+                                self.playing_playlist_id = Some(playlist_id);
+                                self.playing_track = self.playlists[active]
+                                    .sort_model
+                                    .item(0)
+                                    .and_downcast::<TrackObject>();
                                 if let Some(p) = &self.player {
                                     p.load_queue_items(items, 0);
                                 }
@@ -890,9 +989,7 @@ impl App {
             let cue_start = track_obj.as_ref().map(|t| t.cue_start()).unwrap_or(0);
             let pos_rel = pos.saturating_sub(cue_start);
             if !self.user_seeking {
-                if dur_frames > 0 {
-                    self.seek_adj.set_upper(dur_frames as f64);
-                }
+                self.seek_adj.set_upper(dur_frames as f64);
                 self.seek_adj.set_value(pos_rel as f64);
             }
             self.time_label.set_text(&format!(
@@ -918,12 +1015,12 @@ impl App {
             if self.np_artist_label.text() != np_artist.as_str() {
                 self.np_artist_label.set_text(&np_artist);
             }
-            self.status_label.set_text(&self.status_text(state, info));
+            let status = self.status_text(state, info);
+            if self.status_label.text() != status.as_str() {
+                self.status_label.set_text(&status);
+            }
             if let Some(m) = &self.mpris {
-                if matches!(
-                    state,
-                    PlayerState::Playing | PlayerState::Paused | PlayerState::Seeking
-                ) {
+                if matches!(state, PlayerState::Playing | PlayerState::Seeking) {
                     m.set_position(pos_rel, rate);
                 }
             }
@@ -939,6 +1036,7 @@ impl App {
                 if !meta_sent {
                     self.select_current_row(i);
                     if let Some(t) = &track_obj {
+                        self.playing_track = Some(t.clone());
                         self.cover_gen += 1;
                         let gen = self.cover_gen;
                         let tx = self.load_tx.clone();
@@ -958,6 +1056,7 @@ impl App {
                                 t.duration_frames(),
                                 t.sample_rate(),
                                 &t.path(),
+                                t.cue_start(),
                             );
                             m.seeked(pos_rel, rate);
                         }
@@ -985,28 +1084,70 @@ impl App {
     }
 
     fn select_current_row(&mut self, full_index: usize) {
-        let idx = self.active_idx();
-        let pl = &self.playlists[idx];
-        let Some(target_obj) = pl.store.item(full_index as u32) else {
+        let Some(idx) = self.playing_playlist_idx() else {
             return;
         };
-        let Some(target) = target_obj.downcast::<TrackObject>().ok() else {
+        let pl = &self.playlists[idx];
+        let Some(target_obj) = pl.sort_model.item(full_index as u32) else {
             return;
         };
         for i in 0..pl.filter_model.n_items() {
-            if let Some(obj) = pl.filter_model.item(i).and_downcast::<TrackObject>() {
-                if obj.path() == target.path() {
-                    // If the user already selected this row (e.g. just
-                    // double-clicked it), leave selection and scroll
-                    // position untouched — never yank the view.
-                    if pl.selection.selected() != i {
-                        pl.selection.select_item(i, true);
-                        pl.view.scroll_to(i, None, ListScrollFlags::SELECT, None);
+            if pl.filter_model.item(i).as_ref() == Some(&target_obj) {
+                // If the user already selected this row (e.g. just
+                // double-clicked it), leave selection and scroll
+                // position untouched — never yank the view.
+                if pl.selection.selected() != i {
+                    pl.selection.select_item(i, true);
+                    pl.view.scroll_to(i, None, ListScrollFlags::SELECT, None);
+                }
+                return;
+            }
+        }
+    }
+
+    fn hot_swap_player(&mut self) {
+        let (prev_state, prev_idx, prev_pos) = match &self.player {
+            Some(p) => (p.state(), p.current_index(), p.position_frames()),
+            None => (PlayerState::Stopped, None, 0),
+        };
+        let playing_idx = self.playing_playlist_idx();
+
+        // Drop the old engine first so ALSA/Pulse releases the device cleanly.
+        self.player = None;
+        if let Ok(mut slot) = self.player_ref.lock() {
+            *slot = std::sync::Weak::new();
+        }
+
+        let new_player = make_player(&self.config);
+        if let Ok(mut slot) = self.player_ref.lock() {
+            *slot = std::sync::Arc::downgrade(&new_player);
+        }
+        if let (Some(pl_idx), Some(idx)) = (playing_idx, prev_idx) {
+            let items = self.store_queue_items(pl_idx);
+            if idx < items.len() {
+                match prev_state {
+                    PlayerState::Playing | PlayerState::Seeking => {
+                        new_player.play_queue_items(items, idx);
+                        if prev_pos > 0 {
+                            new_player.seek(prev_pos);
+                        }
                     }
-                    return;
+                    PlayerState::Paused => {
+                        new_player.play_queue_items(items, idx);
+                        if prev_pos > 0 {
+                            new_player.seek(prev_pos);
+                        }
+                        new_player.pause();
+                    }
+                    PlayerState::Stopped | PlayerState::Ended => {
+                        new_player.load_queue_items(items, idx);
+                    }
                 }
             }
         }
+        self.player = Some(new_player);
+        self.mpris_index = None;
+        self.last_index = None;
     }
 
     fn on_seek_committed(&self, frames: u64) {
@@ -1031,19 +1172,54 @@ impl App {
         let Some(full) = self.selected_full_index(idx) else {
             return;
         };
-        if let Some(obj) = self.playlists[idx]
-            .store
+        let Some(obj) = self.playlists[idx]
+            .sort_model
             .item(full as u32)
             .and_downcast::<TrackObject>()
-        {
-            let p = obj.path();
-            if let Some(pl) = self.config.playlists.get_mut(idx) {
-                if let Some(pos) = pl.paths.iter().position(|x| x == &p) {
-                    pl.paths.remove(pos);
+        else {
+            return;
+        };
+        let p = obj.path();
+        if let Some(pl) = self.config.playlists.get_mut(idx) {
+            if let Some(pos) = pl.paths.iter().position(|x| x == &p) {
+                pl.paths.remove(pos);
+            }
+        }
+        if let Some(store_idx) = Self::list_index_for_object(&self.playlists[idx].store, &obj) {
+            self.playlists[idx].store.remove(store_idx as u32);
+        }
+        if self.playing_playlist_idx() == Some(idx) {
+            if let Some(player) = self.player.clone() {
+                let cur_idx = player.current_index();
+                let items = self.store_queue_items(idx);
+                if items.is_empty() {
+                    player.stop();
+                    self.playing_playlist_id = None;
+                    self.playing_track = None;
+                    self.mpris_index = None;
+                    self.last_index = None;
+                } else if cur_idx == Some(full) {
+                    player.stop();
+                    let next_idx = full.min(items.len() - 1);
+                    self.playing_track = self.playlists[idx]
+                        .sort_model
+                        .item(next_idx as u32)
+                        .and_downcast::<TrackObject>();
+                    player.load_queue_items(items, next_idx);
+                    self.mpris_index = None;
+                    self.last_index = None;
+                } else if let Some(c) = cur_idx {
+                    let new_c = if c > full { c - 1 } else { c };
+                    player.update_queue_items(items, new_c);
+                    if self.mpris_index == Some(c) {
+                        self.mpris_index = Some(new_c);
+                    }
+                    if self.last_index == Some(c) {
+                        self.last_index = Some(new_c);
+                    }
                 }
             }
         }
-        self.playlists[idx].store.remove(full as u32);
         self.dirty = true;
     }
 }
@@ -1058,10 +1234,10 @@ fn export_playlist_dialog(rc: Rc<RefCell<App>>) {
             if let Some(path) = file.path() {
                 let app = rc.borrow();
                 let idx = app.active_idx();
-                let store = &app.playlists[idx].store;
+                let model = &app.playlists[idx].sort_model;
                 let mut entries = Vec::new();
-                for i in 0..store.n_items() {
-                    if let Some(o) = store.item(i).and_downcast::<TrackObject>() {
+                for i in 0..model.n_items() {
+                    if let Some(o) = model.item(i).and_downcast::<TrackObject>() {
                         entries.push((PathBuf::from(o.path()), o.artist(), o.title()));
                     }
                 }
@@ -1082,7 +1258,8 @@ fn open_files_dialog(rc: Rc<RefCell<App>>) {
     filter.set_name(Some("Audio"));
     filter.add_mime_type("audio/*");
     for pat in [
-        "*.flac", "*.mp3", "*.ogg", "*.opus", "*.wav", "*.m4a", "*.aac",
+        "*.flac", "*.mp3", "*.ogg", "*.opus", "*.wav", "*.m4a", "*.m4b", "*.aac", "*.aif",
+        "*.aiff", "*.wv", "*.cue", "*.m3u", "*.m3u8",
     ] {
         filter.add_pattern(pat);
     }
@@ -1299,6 +1476,18 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         cancel_btn.connect_clicked(move |_| w.close());
     }
     {
+        let w = window.clone();
+        let key_ctl = EventControllerKey::new();
+        key_ctl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk4::gdk::Key::Escape {
+                w.close();
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+        window.add_controller(key_ctl);
+    }
+    {
         let rc2 = rc.clone();
         let window2 = window.clone();
         apply_btn.connect_clicked(move |_| {
@@ -1314,9 +1503,15 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             };
             let vol = vol_spin.value();
             let mut app = rc2.borrow_mut();
-            app.config.output_device = dev_entry.text().to_string();
-            app.config.exclusive = exclusive_btn.is_active();
-            app.config.fades_enabled = fades_btn.is_active();
+            let new_device = dev_entry.text().to_string();
+            let new_exclusive = exclusive_btn.is_active();
+            let new_fades = fades_btn.is_active();
+            let needs_recreate = app.config.output_device != new_device
+                || app.config.exclusive != new_exclusive
+                || app.config.fades_enabled != new_fades;
+            app.config.output_device = new_device;
+            app.config.exclusive = new_exclusive;
+            app.config.fades_enabled = new_fades;
             app.config.rg_mode = mode_str.to_string();
             app.config.rg_preamp_db = preamp_spin.value();
             app.config.volume_db = vol;
@@ -1334,7 +1529,9 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             };
             app.config.crossfeed = cf_cfg;
             app.config.eq_bands = eq_bands_current.borrow().clone();
-            if let Some(p) = &app.player {
+            if needs_recreate {
+                app.hot_swap_player();
+            } else if let Some(p) = &app.player {
                 p.set_volume_db(vol);
                 p.set_replaygain(mode, preamp_spin.value());
                 p.set_eq(app.config.eq_bands.clone());
@@ -1357,12 +1554,41 @@ fn open_settings(rc: Rc<RefCell<App>>) {
 pub fn run() {
     let app = Application::builder()
         .application_id("io.github.muktosur.Muktosur")
+        .flags(gtk4::gio::ApplicationFlags::HANDLES_OPEN)
         .build();
-    app.connect_activate(build);
+    let ui_slot: Rc<RefCell<Option<Rc<RefCell<App>>>>> = Rc::new(RefCell::new(None));
+    {
+        let slot = ui_slot.clone();
+        app.connect_activate(move |a| {
+            let rc = ensure_built(a, &slot);
+            rc.borrow().window.present();
+        });
+    }
+    {
+        let slot = ui_slot.clone();
+        app.connect_open(move |a, files, _| {
+            let rc = ensure_built(a, &slot);
+            let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+            rc.borrow_mut().open_external_paths(paths);
+            rc.borrow().window.present();
+        });
+    }
     app.run();
 }
 
-fn build(app: &Application) {
+fn ensure_built(
+    app: &Application,
+    slot: &Rc<RefCell<Option<Rc<RefCell<App>>>>>,
+) -> Rc<RefCell<App>> {
+    if let Some(existing) = slot.borrow().as_ref() {
+        return existing.clone();
+    }
+    let built = build(app);
+    *slot.borrow_mut() = Some(built.clone());
+    built
+}
+
+fn build(app: &Application) -> Rc<RefCell<App>> {
     let provider = gtk4::CssProvider::new();
     provider.load_from_string(CSS);
     if let Some(display) = gtk4::gdk::Display::default() {
@@ -1488,8 +1714,9 @@ fn build(app: &Application) {
     window.set_child(Some(&vbox));
 
     let player = make_player(&config);
-    let player_for_mpris = std::sync::Arc::downgrade(&player);
-    let mpris = MprisHandle::spawn(player_for_mpris);
+    let player_ref =
+        std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::downgrade(&player)));
+    let mpris = MprisHandle::spawn(player_ref.clone());
 
     let (load_tx, load_rx) = std::sync::mpsc::channel();
     let search_query = Rc::new(RefCell::new(String::new()));
@@ -1499,6 +1726,10 @@ fn build(app: &Application) {
         notebook: notebook.clone(),
         playlists: Vec::new(),
         player: Some(player),
+        player_ref,
+        playing_playlist_id: None,
+        playing_track: None,
+        pending_autoplay: None,
         config: config.clone(),
         play_btn: play_btn.clone(),
         seek_adj: seek_adj.clone(),
@@ -1563,12 +1794,22 @@ fn build(app: &Application) {
                 .unwrap_or(false);
             if !pl.paths.is_empty() && !first_is_playlist_file {
                 let paths: Vec<PathBuf> = pl.paths.iter().map(PathBuf::from).collect();
+                app.playing_playlist_id = Some(app.playlists[active].id);
                 if let Some(player) = &app.player {
                     player.load_queue(paths, 0);
                 }
                 app.startup_cued = true;
             }
         }
+    }
+
+    {
+        let rc2 = rc.clone();
+        notebook.connect_switch_page(move |_, _, _| {
+            if let Ok(mut app) = rc2.try_borrow_mut() {
+                app.dirty = true;
+            }
+        });
     }
 
     // "+" tab button in the notebook action area.
@@ -1725,11 +1966,13 @@ fn build(app: &Application) {
         window.add_controller(key_ctl);
     }
 
-    // Save on close.
+    // Save and shut down the audio engine on close.
     {
         let rc2 = rc.clone();
         window.connect_close_request(move |_| {
-            rc2.borrow_mut().save_config();
+            let mut app = rc2.borrow_mut();
+            app.save_config();
+            app.player = None;
             Propagation::Proceed
         });
     }
@@ -1744,6 +1987,7 @@ fn build(app: &Application) {
     }
 
     window.present();
+    rc
 }
 
 fn db_to_gain_pub(db: f64) -> f64 {

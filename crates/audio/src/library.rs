@@ -156,7 +156,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+            std::str::from_utf8(&bytes[i + 1..i + 3])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
         } else {
             None
         };
@@ -301,5 +303,14 @@ FILE "album rip.flac" WAVE
         assert_eq!(parsed[0].title.as_deref(), Some("Artist - Title A"));
         assert_eq!(parsed[1].path, PathBuf::from("/music/b.mp3"));
         assert_eq!(parsed[1].title.as_deref(), Some("Title B"));
+    }
+
+    #[test]
+    fn percent_decode_does_not_panic_on_non_ascii_after_percent() {
+        let text = "file:///music/%é%20song.mp3\n/music/100%€_track.flac\n";
+        let entries = parse_m3u8(text, Path::new("/music"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, PathBuf::from("/music/%é song.mp3"));
+        assert_eq!(entries[1].path, PathBuf::from("/music/100%€_track.flac"));
     }
 }

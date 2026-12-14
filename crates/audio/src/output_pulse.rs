@@ -45,13 +45,13 @@ fn core_format_for(bits: u16) -> (SampleFormat, u16) {
 
 pub struct PulseOutput {
     tx: Option<SyncSender<Vec<u8>>>,
+    ret_rx: Receiver<Vec<u8>>,
     handle: Option<std::thread::JoinHandle<()>>,
     channels: u16,
     sample_rate: u32,
     bits: u16,
     format: SampleFormat,
     frames: AtomicU64,
-    scratch: Vec<u8>,
 }
 
 impl PulseOutput {
@@ -59,24 +59,43 @@ impl PulseOutput {
         let channels = info.channels.max(1);
         let (format, bits) = core_format_for(info.bits_per_sample);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+        let (ret_tx, ret_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let (rate, pulse_fmt) = (info.sample_rate, pulse_format(format));
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_worker = Arc::clone(&abort);
+        let (rate, pulse_fmt, sample_bytes) = (
+            info.sample_rate,
+            pulse_format(format),
+            format.bytes_per_sample() as u32,
+        );
         let handle = std::thread::spawn(move || {
-            pulse_thread(rx, rate, channels, pulse_fmt, ready_tx);
+            pulse_thread(
+                rx,
+                ret_tx,
+                rate,
+                channels,
+                pulse_fmt,
+                sample_bytes,
+                ready_tx,
+                abort_worker,
+            );
         });
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(tx),
+                ret_rx,
                 handle: Some(handle),
                 channels,
                 sample_rate: info.sample_rate,
                 bits,
                 format,
                 frames: AtomicU64::new(0),
-                scratch: Vec::new(),
             }),
             Ok(Err(e)) => Err(boxed(e)),
-            Err(_) => Err(boxed("timed out connecting to PulseAudio server")),
+            Err(_) => {
+                abort.store(true, Ordering::SeqCst);
+                Err(boxed("timed out connecting to PulseAudio server"))
+            }
         }
     }
 }
@@ -87,12 +106,12 @@ impl Output for PulseOutput {
             return Ok(());
         }
         let needed = samples.len() * self.format.bytes_per_sample();
-        self.scratch.resize(needed, 0);
-        let packed = pack_i32(samples, self.format, &mut self.scratch);
+        let mut buf = self.ret_rx.try_recv().unwrap_or_default();
+        buf.resize(needed, 0);
+        let packed = pack_i32(samples, self.format, &mut buf);
         debug_assert_eq!(packed, needed);
-        let bytes = std::mem::take(&mut self.scratch);
         let tx = self.tx.as_ref().expect("pulse output open");
-        tx.send(bytes)
+        tx.send(buf)
             .map_err(|e| boxed(format!("pulse worker gone: {e}")))?;
         let ch = self.channels.max(1) as usize;
         self.frames
@@ -131,12 +150,16 @@ impl Drop for PulseOutput {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pulse_thread(
     rx: Receiver<Vec<u8>>,
+    ret_tx: SyncSender<Vec<u8>>,
     rate: u32,
     channels: u16,
     pulse_format: PulseFormat,
+    sample_bytes: u32,
     ready_tx: SyncSender<std::result::Result<(), String>>,
+    abort: Arc<AtomicBool>,
 ) {
     let mut ml = match Mainloop::new() {
         Some(m) => m,
@@ -158,13 +181,18 @@ fn pulse_thread(
     }
     let mut guard = 0u32;
     while ctx.get_state() != ContextState::Ready {
+        if abort.load(Ordering::SeqCst) {
+            ctx.disconnect();
+            return;
+        }
         if ctx.get_state() == ContextState::Failed {
             let _ = ready_tx.send(Err("PulseAudio context failed".to_string()));
             return;
         }
-        ml.iterate(true);
+        ml.iterate(false);
+        std::thread::sleep(Duration::from_millis(5));
         guard += 1;
-        if guard > 500 {
+        if guard > 1000 {
             let _ = ready_tx.send(Err("timed out waiting for PulseAudio server".to_string()));
             return;
         }
@@ -185,7 +213,7 @@ fn pulse_thread(
     };
     // ~200 ms server buffer cap so seeks/stops stay responsive in
     // shared mode (stale audio beyond this is discarded by design).
-    let frame_bytes = (channels.max(1) as u32) * 4;
+    let frame_bytes = (channels.max(1) as u32) * sample_bytes.max(1);
     let attr = libpulse_binding::def::BufferAttr {
         maxlength: (rate / 5).saturating_mul(frame_bytes),
         tlength: (rate / 10).saturating_mul(frame_bytes),
@@ -214,15 +242,21 @@ fn pulse_thread(
     }
     let mut guard = 0u32;
     while stream.get_state() != StreamState::Ready {
+        if abort.load(Ordering::SeqCst) {
+            let _ = stream.disconnect();
+            ctx.disconnect();
+            return;
+        }
         if stream.get_state() == StreamState::Failed
             || stream.get_state() == StreamState::Terminated
         {
             let _ = ready_tx.send(Err("PulseAudio stream failed to start".to_string()));
             return;
         }
-        ml.iterate(true);
+        ml.iterate(false);
+        std::thread::sleep(Duration::from_millis(5));
         guard += 1;
-        if guard > 500 {
+        if guard > 1000 {
             let _ = ready_tx.send(Err("timed out waiting for PulseAudio stream".to_string()));
             return;
         }
@@ -231,6 +265,7 @@ fn pulse_thread(
 
     let mut pending: Vec<u8> = Vec::new();
     let mut disconnected = false;
+    let mut last_activity = Instant::now();
     'outer: loop {
         ml.iterate(false);
         match stream.get_state() {
@@ -253,9 +288,17 @@ fn pulse_thread(
                 break 'outer;
             }
             match rx.try_recv() {
-                Ok(bytes) => pending = bytes,
+                Ok(bytes) => {
+                    pending = bytes;
+                    last_activity = Instant::now();
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(1));
+                    let sleep_ms = if last_activity.elapsed() > Duration::from_millis(50) {
+                        15
+                    } else {
+                        1
+                    };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                     continue;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -280,6 +323,10 @@ fn pulse_thread(
         match stream.write_copy(&pending[..n], 0, SeekMode::Relative) {
             Ok(()) => {
                 pending.drain(..n);
+                last_activity = Instant::now();
+                if pending.is_empty() && pending.capacity() > 0 {
+                    let _ = ret_tx.try_send(std::mem::take(&mut pending));
+                }
             }
             Err(_) => {
                 // Would-block races etc.: let the mainloop run and retry.

@@ -53,6 +53,84 @@ pub struct SymphoniaDecoder {
     duration_frames: Option<u64>,
 }
 
+struct ProbedStream {
+    format: Box<dyn FormatReader>,
+    track_id: u32,
+    audio_params: symphonia::core::codecs::audio::AudioCodecParameters,
+    info: StreamInfo,
+    time_base: TimeBase,
+    duration_frames: Option<u64>,
+    opus_trim: (u64, Option<u64>),
+}
+
+fn probe_stream(source: Box<dyn MediaSource + Send>, extension: Option<&str>) -> Result<ProbedStream> {
+    let mut format = probe_format(source, extension)?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or("no audio track found")?
+        .clone();
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|cp| cp.audio())
+        .ok_or("track has no audio codec parameters")?
+        .clone();
+
+    let (rg_track, rg_album, rg_peak) = {
+        let metadata = format.metadata();
+        read_replaygain_tags(&metadata)
+    };
+    let info = StreamInfo {
+        sample_rate: audio_params.sample_rate.unwrap_or(0),
+        channels: audio_params
+            .channels
+            .as_ref()
+            .map(|c| c.count() as u16)
+            .unwrap_or(0),
+        bits_per_sample: audio_params.bits_per_sample.unwrap_or(0) as u16,
+        replaygain_track_db: rg_track,
+        replaygain_album_db: rg_album,
+        replaygain_peak: rg_peak,
+    };
+
+    let time_base = track
+        .time_base
+        .unwrap_or_else(|| TimeBase::try_from_recip(info.sample_rate).unwrap_or_default());
+
+    #[allow(unused_mut)]
+    let mut duration_frames = track
+        .duration
+        .map(|d| ts_to_frames(Timestamp::from(d.get() as i64), time_base, info.sample_rate));
+
+    #[allow(unused_mut)]
+    let mut opus_trim: (u64, Option<u64>) = (0, None);
+    #[cfg(feature = "opus")]
+    {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+        if audio_params.codec == CODEC_ID_OPUS {
+            if let Some(extra) = &audio_params.extra_data {
+                if extra.len() >= 12 && &extra[0..8] == b"OpusHead" {
+                    let preskip = u16::from_le_bytes([extra[10], extra[11]]) as u64;
+                    opus_trim = (preskip, duration_frames);
+                    if let Some(d) = duration_frames {
+                        duration_frames = Some(d.saturating_sub(preskip));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ProbedStream {
+        format,
+        track_id: track.id,
+        audio_params,
+        info,
+        time_base,
+        duration_frames,
+        opus_trim,
+    })
+}
+
 impl SymphoniaDecoder {
     pub fn open(path: &Path) -> Result<Self> {
         let file: Box<dyn MediaSource + Send> = Box::new(File::open(path)?);
@@ -79,7 +157,7 @@ impl SymphoniaDecoder {
         }
         // AAC-in-MP4 priming/padding trim (Symphonia's MP4 demuxer parses
         // `elst` and discards it; `iTunSMPB` is unread — see PLAN.md).
-        if matches!(ext, Some("m4a" | "mp4" | "m4b" | "M4A" | "MP4")) {
+        if matches!(ext, Some("m4a" | "mp4" | "m4b" | "M4A" | "MP4" | "M4B")) {
             if let Ok(mut f) = File::open(path) {
                 if let Some(raw) = parse_mp4_trim(&mut f) {
                     let trim = resolve_trim(raw, decoder.info.sample_rate);
@@ -95,91 +173,14 @@ impl SymphoniaDecoder {
         self.trim_end_raw = Some(trim.priming_frames + trim.total_frames);
         self.skip_frames = trim.priming_frames;
         self.raw_frames_decoded = 0;
+        self.duration_frames = Some(trim.total_frames);
     }
 
     pub fn open_source(
         source: Box<dyn MediaSource + Send>,
         extension: Option<&str>,
     ) -> Result<Self> {
-        let mss = MediaSourceStream::new(source, Default::default());
-
-        let mut hint = Hint::new();
-        if let Some(ext) = extension {
-            hint.with_extension(ext);
-        }
-
-        // Decoder-side gapless trimming on (MP3/LAME, FLAC). AAC-in-MP4
-        // priming still needs wrapper-level trim (PLAN.md, Spike D).
-        let mut probe = symphonia::core::formats::probe::Probe::new();
-        symphonia::default::register_enabled_formats(&mut probe);
-        #[cfg(feature = "wavpack")]
-        probe.register_format_at_tier::<symphonia_codec_wavpack::WavPackReader>(
-            symphonia::core::common::Tier::Fallback,
-        );
-        let mut format = probe.probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )?;
-
-        let track = format
-            .default_track(TrackType::Audio)
-            .ok_or("no audio track found")?
-            .clone();
-        let audio_params = track
-            .codec_params
-            .as_ref()
-            .and_then(|cp| cp.audio())
-            .ok_or("track has no audio codec parameters")?
-            .clone();
-
-        let (rg_track, rg_album, rg_peak) = {
-            let metadata = format.metadata();
-            read_replaygain_tags(&metadata)
-        };
-        let info = StreamInfo {
-            sample_rate: audio_params.sample_rate.unwrap_or(0),
-            channels: audio_params
-                .channels
-                .as_ref()
-                .map(|c| c.count() as u16)
-                .unwrap_or(0),
-            bits_per_sample: audio_params.bits_per_sample.unwrap_or(0) as u16,
-            replaygain_track_db: rg_track,
-            replaygain_album_db: rg_album,
-            replaygain_peak: rg_peak,
-        };
-
-        let time_base = track
-            .time_base
-            .unwrap_or_else(|| TimeBase::try_from_recip(info.sample_rate).unwrap_or_default());
-
-        let duration_frames = track
-            .duration
-            .map(|d| ts_to_frames(Timestamp::from(d.get() as i64), time_base, info.sample_rate));
-
-        // Opus: symphonia-opus does not trim preskip itself (the caller
-        // must discard it), and the Ogg demuxer does not trim end
-        // padding — reuse the MP4 trim machinery with the OpusHead
-        // pre-skip and the container duration.
-        #[allow(unused_mut)]
-        let mut opus_trim: (u64, Option<u64>) = (0, None);
-        #[cfg(feature = "opus")]
-        {
-            use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
-            if audio_params.codec == CODEC_ID_OPUS {
-                if let Some(extra) = &audio_params.extra_data {
-                    if extra.len() >= 12 && &extra[0..8] == b"OpusHead" {
-                        let preskip = u16::from_le_bytes([extra[10], extra[11]]) as u64;
-                        // Ogg granule-position duration counts raw
-                        // samples including preskip, unlike iTunSMPB
-                        // totals — so the raw end is the duration itself.
-                        opus_trim = (preskip, duration_frames);
-                    }
-                }
-            }
-        }
+        let probed = probe_stream(source, extension)?;
 
         let dec_opts = AudioDecoderOptions::default().gapless(true);
         let mut registry = symphonia::core::codecs::registry::CodecRegistry::new();
@@ -192,22 +193,22 @@ impl SymphoniaDecoder {
         registry.register_audio_decoder_at_tier::<symphonia_codec_wavpack::WavPackDecoder>(
             symphonia::core::common::Tier::Fallback,
         );
-        let decoder = registry.make_audio_decoder(&audio_params, &dec_opts)?;
+        let decoder = registry.make_audio_decoder(&probed.audio_params, &dec_opts)?;
 
         Ok(Self {
-            format,
+            format: probed.format,
             decoder,
-            track_id: track.id,
-            info,
+            track_id: probed.track_id,
+            info: probed.info,
             pending: VecDeque::new(),
             scratch: Vec::new(),
             eof: false,
-            time_base,
-            skip_frames: opus_trim.0,
-            trim_start_frames: opus_trim.0,
-            trim_end_raw: opus_trim.1,
+            time_base: probed.time_base,
+            skip_frames: probed.opus_trim.0,
+            trim_start_frames: probed.opus_trim.0,
+            trim_end_raw: probed.opus_trim.1,
             raw_frames_decoded: 0,
-            duration_frames,
+            duration_frames: probed.duration_frames,
         })
     }
 
@@ -316,21 +317,34 @@ pub struct CoverArt {
     pub data: Vec<u8>,
 }
 
+fn probe_format(
+    source: Box<dyn MediaSource + Send>,
+    extension: Option<&str>,
+) -> Result<Box<dyn FormatReader>> {
+    let mss = MediaSourceStream::new(source, Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = extension {
+        hint.with_extension(ext);
+    }
+    let mut probe = symphonia::core::formats::probe::Probe::new();
+    symphonia::default::register_enabled_formats(&mut probe);
+    #[cfg(feature = "wavpack")]
+    probe.register_format_at_tier::<symphonia_codec_wavpack::WavPackReader>(
+        symphonia::core::common::Tier::Fallback,
+    );
+    Ok(probe.probe(
+        &hint,
+        mss,
+        FormatOptions::default(),
+        MetadataOptions::default(),
+    )?)
+}
+
 pub fn read_cover_art(path: &Path) -> Result<Option<CoverArt>> {
     let mut format = {
         let file = Box::new(File::open(path)?);
-        let source: Box<dyn MediaSource + Send> = file;
-        let mss = MediaSourceStream::new(source, Default::default());
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            hint.with_extension(ext);
-        }
-        symphonia::default::get_probe().probe(
-            &hint,
-            mss,
-            FormatOptions::default(),
-            MetadataOptions::default(),
-        )?
+        let ext = path.extension().and_then(|e| e.to_str());
+        probe_format(file, ext)?
     };
     let metadata = format.metadata();
     if let Some(rev) = metadata.current() {
@@ -353,27 +367,66 @@ pub fn read_cover_art(path: &Path) -> Result<Option<CoverArt>> {
     Ok(None)
 }
 
-/// Read display tags + stream info without decoding audio.
+/// Read display tags + stream info without instantiating an audio decoder.
 pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
-    let mut decoder = SymphoniaDecoder::open(path)?;
-    let mut meta = decoder.track_metadata();
-    // Symphonia's MP3 demuxer exposes no ID3 metadata; fill any gaps
-    // from the ID3v2/v1 tags directly (no-op for untagged formats).
-    if meta.title.is_none() || meta.artist.is_none() || meta.album.is_none() {
+    let ext = path.extension().and_then(|e| e.to_str());
+    let file: Box<dyn MediaSource + Send> = Box::new(File::open(path)?);
+    let mut probed = probe_stream(file, ext)?;
+    let (mut title, mut artist, mut album) = {
+        let metadata = probed.format.metadata();
+        read_tag_strings(&metadata)
+    };
+    let mut info = probed.info;
+    let mut duration_frames = probed.duration_frames;
+
+    if matches!(ext, Some("m4a" | "mp4" | "m4b" | "M4A" | "MP4" | "M4B")) {
         if let Ok(mut f) = File::open(path) {
-            let id3 = parse_id3(&mut f);
-            if meta.title.is_none() {
-                meta.title = id3.title;
-            }
-            if meta.artist.is_none() {
-                meta.artist = id3.artist;
-            }
-            if meta.album.is_none() {
-                meta.album = id3.album;
+            if let Some(raw) = parse_mp4_trim(&mut f) {
+                let trim = resolve_trim(raw, info.sample_rate);
+                duration_frames = Some(trim.total_frames);
             }
         }
     }
-    Ok(meta)
+
+    // Symphonia's MP3 demuxer exposes no ID3 metadata; fill any gaps
+    // from ID3v2/v1 tags in a single pass.
+    if title.is_none()
+        || artist.is_none()
+        || album.is_none()
+        || info.replaygain_track_db.is_none()
+        || info.replaygain_album_db.is_none()
+        || info.replaygain_peak.is_none()
+    {
+        if let Ok(mut f) = File::open(path) {
+            let id3 = parse_id3(&mut f);
+            if title.is_none() {
+                title = id3.title;
+            }
+            if artist.is_none() {
+                artist = id3.artist;
+            }
+            if album.is_none() {
+                album = id3.album;
+            }
+            if info.replaygain_track_db.is_none() {
+                info.replaygain_track_db = id3.rg_track_db;
+            }
+            if info.replaygain_album_db.is_none() {
+                info.replaygain_album_db = id3.rg_album_db;
+            }
+            if info.replaygain_peak.is_none() {
+                info.replaygain_peak = id3.rg_peak;
+            }
+        }
+    }
+
+    Ok(TrackMetadata {
+        title,
+        artist,
+        album,
+        duration_frames,
+        info,
+    })
 }
 
 /// Decode an entire file, counting frames (Phase 0 probe tool).
@@ -928,7 +981,7 @@ fn parse_id3_frames(version: u8, body: &[u8], tags: &mut Id3Tags) {
         if body[pos] == 0 {
             break; // padding
         }
-        let (id, size, header_len) = if version == 2 {
+        let (id, size, header_len, frame_flags2) = if version == 2 {
             if pos + 6 > body.len() {
                 break;
             }
@@ -936,28 +989,38 @@ fn parse_id3_frames(version: u8, body: &[u8], tags: &mut Id3Tags) {
             let size = ((body[pos + 3] as usize) << 16)
                 | ((body[pos + 4] as usize) << 8)
                 | body[pos + 5] as usize;
-            (id, size, 6)
+            (id, size, 6, 0u8)
         } else if version >= 4 {
             if pos + 10 > body.len() {
                 break;
             }
             let id = String::from_utf8_lossy(&body[pos..pos + 4]).into_owned();
             let size = id3_synchsafe(&body[pos + 4..pos + 8]);
-            (id, size, 10)
+            (id, size, 10, body[pos + 9])
         } else {
             if pos + 10 > body.len() {
                 break;
             }
             let id = String::from_utf8_lossy(&body[pos..pos + 4]).into_owned();
             let size = u32::from_be_bytes(body[pos + 4..pos + 8].try_into().unwrap()) as usize;
-            (id, size, 10)
+            (id, size, 10, 0u8)
         };
         let start = pos + header_len;
         if start > body.len() {
             break;
         }
         let end = start.saturating_add(size).min(body.len());
-        apply_id3_frame(&id, &body[start..end], tags);
+        let mut frame_start = start;
+        if version >= 4 && (frame_flags2 & 0x01) != 0 && frame_start + 4 <= end {
+            // Data Length Indicator precedes the frame payload.
+            frame_start += 4;
+        }
+        if version >= 4 && (frame_flags2 & 0x02) != 0 {
+            let deunsynced = id3_deunsync(&body[frame_start..end]);
+            apply_id3_frame(&id, &deunsynced, tags);
+        } else {
+            apply_id3_frame(&id, &body[frame_start..end], tags);
+        }
         pos = start.saturating_add(size);
         if pos > body.len() {
             break;
@@ -965,30 +1028,37 @@ fn parse_id3_frames(version: u8, body: &[u8], tags: &mut Id3Tags) {
     }
 }
 
+const MAX_ID3_TAG_BYTES: usize = 32 * 1024 * 1024;
+
 fn parse_id3<R: Read + Seek>(reader: &mut R) -> Id3Tags {
     let mut tags = Id3Tags::default();
-    if reader.seek(SeekFrom::Start(0)).is_ok() {
-        let mut header = [0u8; 10];
-        if reader.read_exact(&mut header).is_ok() && &header[0..3] == b"ID3" {
-            let version = header[3];
-            let flags = header[5];
-            let tag_size = id3_synchsafe(&header[6..10]);
-            let mut body = vec![0u8; tag_size];
-            if reader.read_exact(&mut body).is_ok() {
-                if flags & 0x80 != 0 {
-                    body = id3_deunsync(&body);
-                }
-                let mut pos = 0usize;
-                if flags & 0x40 != 0 && body.len() >= 4 {
-                    // Extended header precedes the frames.
-                    pos = if version >= 4 {
-                        id3_synchsafe(&body[0..4])
-                    } else {
-                        4 + u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize
-                    };
-                }
-                if pos < body.len() {
-                    parse_id3_frames(version, &body[pos..], &mut tags);
+    if let Ok(file_len) = reader.seek(SeekFrom::End(0)) {
+        if reader.seek(SeekFrom::Start(0)).is_ok() {
+            let mut header = [0u8; 10];
+            if reader.read_exact(&mut header).is_ok() && &header[0..3] == b"ID3" {
+                let version = header[3];
+                let flags = header[5];
+                let tag_size = id3_synchsafe(&header[6..10]);
+                if tag_size <= MAX_ID3_TAG_BYTES && (tag_size as u64) <= file_len.saturating_sub(10)
+                {
+                    let mut body = vec![0u8; tag_size];
+                    if reader.read_exact(&mut body).is_ok() {
+                        if flags & 0x80 != 0 {
+                            body = id3_deunsync(&body);
+                        }
+                        let mut pos = 0usize;
+                        if flags & 0x40 != 0 && body.len() >= 4 {
+                            // Extended header precedes the frames.
+                            pos = if version >= 4 {
+                                id3_synchsafe(&body[0..4])
+                            } else {
+                                4 + u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize
+                            };
+                        }
+                        if pos < body.len() {
+                            parse_id3_frames(version, &body[pos..], &mut tags);
+                        }
+                    }
                 }
             }
         }
@@ -1310,5 +1380,13 @@ mod tests {
         let tags = parse_id3(&mut Cursor::new(vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3]));
         assert!(tags.title.is_none() && tags.artist.is_none() && tags.album.is_none());
         assert!(tags.cover.is_none());
+    }
+
+    #[test]
+    fn id3_corrupt_oversized_header_does_not_oom() {
+        // Synchsafe 0x7f7f7f7f = 256 MiB - 1 on a 10-byte file.
+        let bytes = vec![b'I', b'D', b'3', 3, 0, 0, 0x7f, 0x7f, 0x7f, 0x7f];
+        let tags = parse_id3(&mut Cursor::new(bytes));
+        assert!(tags.title.is_none() && tags.cover.is_none());
     }
 }

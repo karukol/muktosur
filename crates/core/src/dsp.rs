@@ -171,7 +171,41 @@ pub struct Biquad {
 }
 
 impl Biquad {
+    fn identity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn valid_params(sample_rate: f64, freq_hz: f64, q: f64) -> Option<(f64, f64)> {
+        if !sample_rate.is_finite()
+            || !freq_hz.is_finite()
+            || sample_rate <= 0.0
+            || freq_hz <= 0.0
+            || freq_hz >= sample_rate * 0.499
+        {
+            return None;
+        }
+        let q = if q.is_finite() && q > 0.0 {
+            q.max(0.01)
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        };
+        Some((2.0 * std::f64::consts::PI * freq_hz / sample_rate, q))
+    }
+
     fn from_coeffs(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        if !a0.is_finite() || a0.abs() < 1e-12 {
+            return Self::identity();
+        }
         Self {
             b0: b0 / a0,
             b1: b1 / a0,
@@ -186,8 +220,15 @@ impl Biquad {
     }
 
     pub fn low_shelf(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let Some((w, q)) = Self::valid_params(sample_rate, freq_hz, q) else {
+            return Self::identity();
+        };
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-60.0, 60.0)
+        } else {
+            0.0
+        };
         let a = db_to_gain(gain_db / 2.0);
-        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
         let alpha = w.sin() / (2.0 * q);
         let cos_w = w.cos();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
@@ -202,8 +243,15 @@ impl Biquad {
     }
 
     pub fn high_shelf(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let Some((w, q)) = Self::valid_params(sample_rate, freq_hz, q) else {
+            return Self::identity();
+        };
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-60.0, 60.0)
+        } else {
+            0.0
+        };
         let a = db_to_gain(gain_db / 2.0);
-        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
         let alpha = w.sin() / (2.0 * q);
         let cos_w = w.cos();
         let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
@@ -218,7 +266,9 @@ impl Biquad {
     }
 
     pub fn low_pass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
-        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let Some((w, q)) = Self::valid_params(sample_rate, freq_hz, q) else {
+            return Self::identity();
+        };
         let alpha = w.sin() / (2.0 * q);
         let cos_w = w.cos();
         Self::from_coeffs(
@@ -232,7 +282,9 @@ impl Biquad {
     }
 
     pub fn high_pass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
-        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
+        let Some((w, q)) = Self::valid_params(sample_rate, freq_hz, q) else {
+            return Self::identity();
+        };
         let alpha = w.sin() / (2.0 * q);
         let cos_w = w.cos();
         Self::from_coeffs(
@@ -246,8 +298,15 @@ impl Biquad {
     }
 
     pub fn peaking(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let Some((w, q)) = Self::valid_params(sample_rate, freq_hz, q) else {
+            return Self::identity();
+        };
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-60.0, 60.0)
+        } else {
+            0.0
+        };
         let a = db_to_gain(gain_db / 2.0);
-        let w = 2.0 * std::f64::consts::PI * freq_hz / sample_rate;
         let alpha = w.sin() / (2.0 * q);
         let cos_w = w.cos();
         let b0 = 1.0 + alpha * a;
@@ -256,17 +315,7 @@ impl Biquad {
         let a0 = 1.0 + alpha / a;
         let a1 = -2.0 * cos_w;
         let a2 = 1.0 - alpha / a;
-        Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
+        Self::from_coeffs(b0, b1, b2, a0, a1, a2)
     }
 
     pub fn process(&mut self, x: f64) -> f64 {
@@ -675,5 +724,23 @@ mod tests {
         assert_eq!(bands[0].q, 1.41);
         assert_eq!(bands[1].kind, EqBandKind::HighShelf);
         assert_eq!(bands[1].gain_db, -3.5);
+    }
+
+    #[test]
+    fn biquad_above_nyquist_stays_finite_and_bounded() {
+        let mut filters = [
+            Biquad::peaking(22_050.0, 20_000.0, 1.0, 12.0),
+            Biquad::low_shelf(22_050.0, 11_025.0, 0.7, 6.0),
+            Biquad::high_shelf(32_000.0, 18_000.0, 0.0, -6.0),
+            Biquad::low_pass(0.0, 1000.0, 1.0),
+            Biquad::high_pass(48_000.0, -50.0, 1.0),
+        ];
+        for b in &mut filters {
+            for i in 0..1000 {
+                let x = if i == 0 { 1.0 } else { 0.5 };
+                let y = b.process(x);
+                assert!(y.is_finite() && y.abs() <= 2.0, "unstable output {y}");
+            }
+        }
     }
 }
