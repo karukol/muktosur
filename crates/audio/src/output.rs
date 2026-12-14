@@ -35,6 +35,10 @@ pub trait Output: Send {
     fn is_released(&self) -> bool {
         false
     }
+    /// Short human-readable backend label (`"ALSA"`, `"PipeWire"`, `"PulseAudio"`).
+    fn backend_name(&self) -> &'static str {
+        "Output"
+    }
 }
 
 /// Creates fresh outputs when a track's stream format changes
@@ -53,8 +57,9 @@ pub trait OutputFactory: Send {
     fn reset_yield(&mut self) {}
 }
 
-/// Shared ALSA-exclusive -> Pulse-shared fallback factory used by GUI and CLI.
-#[cfg(any(feature = "alsa", feature = "pulse"))]
+/// Shared ALSA-exclusive -> PipeWire-native / Pulse-shared fallback factory
+/// used by GUI and CLI.
+#[cfg(any(feature = "alsa", feature = "pulse", feature = "pipewire"))]
 pub struct DualOutputFactory {
     device: String,
     exclusive: bool,
@@ -65,7 +70,7 @@ pub struct DualOutputFactory {
     yielded_to_requester: bool,
 }
 
-#[cfg(any(feature = "alsa", feature = "pulse"))]
+#[cfg(any(feature = "alsa", feature = "pulse", feature = "pipewire"))]
 impl DualOutputFactory {
     pub fn new(device: impl Into<String>, exclusive: bool) -> Self {
         Self {
@@ -84,6 +89,23 @@ impl DualOutputFactory {
         self
     }
 
+    fn open_pipewire(
+        target: Option<&str>,
+        info: muktosur_core::StreamInfo,
+    ) -> Result<Box<dyn Output>> {
+        #[cfg(feature = "pipewire")]
+        {
+            Ok(Box::new(crate::output_pipewire::PipeWireOutput::open_target(
+                target, info,
+            )?))
+        }
+        #[cfg(not(feature = "pipewire"))]
+        {
+            let _ = (target, info);
+            Err("PipeWire output needs --features pipewire (and libpipewire-0.3-dev)".into())
+        }
+    }
+
     fn open_pulse(
         info: muktosur_core::StreamInfo,
         fallback_err: Option<Box<dyn std::error::Error + Send + Sync>>,
@@ -99,9 +121,44 @@ impl DualOutputFactory {
             Err(fallback_err.unwrap_or_else(|| "pulse output needs --features pulse".into()))
         }
     }
+
+    /// Open shared mode, preferring native PipeWire over PulseAudio fallback.
+    fn open_shared(
+        info: muktosur_core::StreamInfo,
+        fallback_err: Option<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Result<Box<dyn Output>> {
+        #[cfg(feature = "pipewire")]
+        {
+            match Self::open_pipewire(None, info) {
+                Ok(out) => Ok(out),
+                Err(pw_err) => {
+                    #[cfg(feature = "pulse")]
+                    {
+                        eprintln!(
+                            "muktosur: PipeWire shared output unavailable ({pw_err}); \
+                             falling back to PulseAudio"
+                        );
+                        Self::open_pulse(info, fallback_err.or(Some(pw_err)))
+                    }
+                    #[cfg(not(feature = "pulse"))]
+                    Err(fallback_err.unwrap_or(pw_err))
+                }
+            }
+        }
+        #[cfg(all(not(feature = "pipewire"), feature = "pulse"))]
+        {
+            Self::open_pulse(info, fallback_err)
+        }
+        #[cfg(all(not(feature = "pipewire"), not(feature = "pulse")))]
+        {
+            let _ = info;
+            Err(fallback_err
+                .unwrap_or_else(|| "shared output needs --features pipewire or pulse".into()))
+        }
+    }
 }
 
-#[cfg(any(feature = "alsa", feature = "pulse"))]
+#[cfg(any(feature = "alsa", feature = "pulse", feature = "pipewire"))]
 impl OutputFactory for DualOutputFactory {
     fn release_reservation(&mut self) {
         #[cfg(feature = "alsa")]
@@ -110,7 +167,7 @@ impl OutputFactory for DualOutputFactory {
                 if !self.yielded_to_requester {
                     eprintln!(
                         "muktosur: ALSA {} released to higher-priority requester; \
-                         falling back to shared Pulse output",
+                         falling back to shared output",
                         self.device
                     );
                 }
@@ -128,13 +185,34 @@ impl OutputFactory for DualOutputFactory {
     }
 
     fn open(&mut self, info: muktosur_core::StreamInfo) -> Result<Box<dyn Output>> {
+        if self.device == "pipewire" {
+            #[cfg(feature = "alsa")]
+            {
+                self.reservation = None;
+            }
+            return Self::open_pipewire(None, info);
+        }
+        if let Some(target) = self.device.strip_prefix("pipewire:") {
+            #[cfg(feature = "alsa")]
+            {
+                self.reservation = None;
+            }
+            return Self::open_pipewire(Some(target), info);
+        }
         // Shared mode requested explicitly, or device is the Pulse API.
-        if self.device == "pulse" || (self.device.starts_with("hw:") && !self.exclusive) {
+        if self.device == "pulse" {
             #[cfg(feature = "alsa")]
             {
                 self.reservation = None;
             }
             return Self::open_pulse(info, None);
+        }
+        if self.device.starts_with("hw:") && !self.exclusive {
+            #[cfg(feature = "alsa")]
+            {
+                self.reservation = None;
+            }
+            return Self::open_shared(info, None);
         }
         #[cfg(feature = "alsa")]
         {
@@ -143,7 +221,7 @@ impl OutputFactory for DualOutputFactory {
                 if !self.yielded_to_requester {
                     eprintln!(
                         "muktosur: ALSA {} released to higher-priority requester; \
-                         falling back to shared Pulse output",
+                         falling back to shared output",
                         self.device
                     );
                 }
@@ -151,7 +229,7 @@ impl OutputFactory for DualOutputFactory {
                 self.reservation = None;
             }
             if self.yielded_to_requester {
-                return Self::open_pulse(
+                return Self::open_shared(
                     info,
                     Some(
                         format!(
@@ -166,11 +244,9 @@ impl OutputFactory for DualOutputFactory {
                 match DeviceReservation::acquire_detailed(&self.device) {
                     Ok(r) => self.reservation = Some(r),
                     Err(AcquireError::Refused(msg)) => {
-                        eprintln!(
-                            "muktosur: {msg}; falling back to shared Pulse output"
-                        );
+                        eprintln!("muktosur: {msg}; falling back to shared output");
                         self.yielded_to_requester = true;
-                        return Self::open_pulse(info, Some(msg.into()));
+                        return Self::open_shared(info, Some(msg.into()));
                     }
                     Err(AcquireError::Unavailable(e)) => eprintln!(
                         "muktosur: device reservation for {} unavailable: {e} (continuing without)",
@@ -189,11 +265,11 @@ impl OutputFactory for DualOutputFactory {
                 Err(e) => {
                     if self.device.starts_with("hw:") {
                         eprintln!(
-                            "muktosur: ALSA {} failed ({e}); falling back to shared Pulse output",
+                            "muktosur: ALSA {} failed ({e}); falling back to shared output",
                             self.device
                         );
                         self.reservation = None;
-                        Self::open_pulse(info, Some(e))
+                        Self::open_shared(info, Some(e))
                     } else {
                         Err(e)
                     }

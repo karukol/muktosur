@@ -1,7 +1,7 @@
 //! GTK4 interface (Phase 4 MVP): playlist tabs, transport, seek/volume,
 //! signal-path status bar, drag-and-drop, settings, MPRIS sync.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use gtk4::{
     Adjustment, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColumnView,
     ColumnViewColumn, CustomFilter, CustomSorter, DropDown, Entry, EventControllerKey, FileDialog,
     FileFilter, FilterChange, FilterListModel, Label, ListScrollFlags, Notebook, Orientation,
-    Scale, ScrolledWindow, SearchEntry, SignalListItemFactory, SingleSelection, SortListModel,
-    SpinButton, StringList, Window,
+    PolicyType, Scale, ScrolledWindow, SearchEntry, SignalListItemFactory, SingleSelection,
+    SizeGroup, SizeGroupMode, SortListModel, SpinButton, StringList, Window,
 };
 use muktosur_audio::decode::read_metadata;
 use muktosur_audio::engine::{Player, PlayerConfig, PlayerState};
@@ -846,12 +846,23 @@ impl App {
         } else {
             "DSP active"
         };
-        let device = if self.config.output_device == "pulse"
-            || (self.config.output_device.starts_with("hw:") && !self.config.exclusive)
+        let backend = self.player.as_ref().and_then(|p| p.output_backend());
+        let device = if self.config.output_device == "pipewire"
+            || self.config.output_device.starts_with("pipewire:")
         {
+            "PipeWire".to_string()
+        } else if self.config.output_device == "pulse" {
             "PulseAudio".to_string()
         } else if self.config.output_device.starts_with("hw:") && !hw_path {
-            "PulseAudio (fallback)".to_string()
+            match backend {
+                Some("PipeWire") if self.config.exclusive => "PipeWire (fallback)".to_string(),
+                Some("PipeWire") => "PipeWire".to_string(),
+                Some("PulseAudio") if self.config.exclusive => {
+                    "PulseAudio (fallback)".to_string()
+                }
+                Some(b) => b.to_string(),
+                None => "shared".to_string(),
+            }
         } else if self.config.output_device == "default" {
             "ALSA default".to_string()
         } else {
@@ -1322,6 +1333,225 @@ fn eq_preset(index: u32) -> Vec<EqBand> {
     }
 }
 
+fn eq_preset_index(bands: &[EqBand]) -> u32 {
+    if bands.is_empty() {
+        0
+    } else if bands == eq_preset(1) {
+        1
+    } else if bands == eq_preset(2) {
+        2
+    } else if bands == eq_preset(3) {
+        3
+    } else {
+        4
+    }
+}
+
+fn eq_kind_to_index(kind: EqBandKind) -> u32 {
+    match kind {
+        EqBandKind::Peaking => 0,
+        EqBandKind::LowShelf => 1,
+        EqBandKind::HighShelf => 2,
+        EqBandKind::LowPass => 3,
+        EqBandKind::HighPass => 4,
+    }
+}
+
+fn eq_kind_from_index(idx: u32) -> EqBandKind {
+    match idx {
+        1 => EqBandKind::LowShelf,
+        2 => EqBandKind::HighShelf,
+        3 => EqBandKind::LowPass,
+        4 => EqBandKind::HighPass,
+        _ => EqBandKind::Peaking,
+    }
+}
+
+fn eq_kind_uses_gain(kind: EqBandKind) -> bool {
+    !matches!(kind, EqBandKind::LowPass | EqBandKind::HighPass)
+}
+
+#[derive(Clone)]
+struct EqEditor {
+    rows_box: glib::WeakRef<GtkBox>,
+    bands: Rc<RefCell<Vec<EqBand>>>,
+    preset_dropdown: DropDown,
+    status_label: Label,
+    updating: Rc<Cell<bool>>,
+    col_kind: SizeGroup,
+    col_freq: SizeGroup,
+    col_q: SizeGroup,
+    col_gain: SizeGroup,
+    col_remove: SizeGroup,
+}
+
+impl EqEditor {
+    fn sync_preset_dropdown(&self) {
+        let idx = eq_preset_index(&self.bands.borrow());
+        self.updating.set(true);
+        self.preset_dropdown.set_selected(idx);
+        self.updating.set(false);
+    }
+
+    fn update_count_status(&self) {
+        let count = self.bands.borrow().len();
+        let text = match count {
+            0 => "Flat (0 bands)".to_string(),
+            1 => "1 band".to_string(),
+            n => format!("{n} bands"),
+        };
+        self.status_label.set_text(&text);
+    }
+
+    fn rebuild(&self) {
+        let Some(rows_box) = self.rows_box.upgrade() else {
+            return;
+        };
+        while let Some(child) = rows_box.first_child() {
+            rows_box.remove(&child);
+        }
+        let snapshot = self.bands.borrow().clone();
+        self.update_count_status();
+        if snapshot.is_empty() {
+            let empty = Label::new(Some(
+                "No EQ bands active (Flat). Add a band, choose a preset, or import an AutoEq profile.",
+            ));
+            empty.add_css_class("dim-label");
+            empty.set_wrap(true);
+            empty.set_xalign(0.0);
+            empty.set_margin_top(10);
+            empty.set_margin_bottom(10);
+            rows_box.append(&empty);
+            return;
+        }
+        for (idx, band) in snapshot.iter().enumerate() {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+
+            let kind_model = StringList::new(&[
+                "Peaking",
+                "Low Shelf",
+                "High Shelf",
+                "Low Pass",
+                "High Pass",
+            ]);
+            let kind_dd = DropDown::new(Some(kind_model), None::<gtk4::Expression>);
+            kind_dd.set_selected(eq_kind_to_index(band.kind));
+            kind_dd.set_tooltip_text(Some("Filter type (PK / LS / HS / LP / HP)"));
+            self.col_kind.add_widget(&kind_dd);
+
+            let freq_spin = SpinButton::with_range(10.0, 24_000.0, 10.0);
+            freq_spin.set_increments(10.0, 100.0);
+            freq_spin.set_digits(1);
+            freq_spin.set_width_chars(7);
+            freq_spin.set_value(band.freq_hz.clamp(10.0, 24_000.0));
+            freq_spin.set_tooltip_text(Some("Center / cutoff frequency in Hz"));
+            self.col_freq.add_widget(&freq_spin);
+
+            let q_spin = SpinButton::with_range(0.1, 20.0, 0.05);
+            q_spin.set_increments(0.05, 0.5);
+            q_spin.set_digits(2);
+            q_spin.set_width_chars(5);
+            q_spin.set_value(band.q.clamp(0.1, 20.0));
+            q_spin.set_tooltip_text(Some("Filter Q factor"));
+            self.col_q.add_widget(&q_spin);
+
+            let gain_box = GtkBox::new(Orientation::Horizontal, 6);
+            gain_box.set_hexpand(true);
+            let gain_adj = Adjustment::new(band.gain_db.clamp(-24.0, 24.0), -24.0, 24.0, 0.5, 2.0, 0.0);
+            let gain_scale = Scale::new(Orientation::Horizontal, Some(&gain_adj));
+            gain_scale.set_draw_value(false);
+            gain_scale.set_hexpand(true);
+            gain_scale.add_mark(0.0, gtk4::PositionType::Bottom, None);
+            gain_scale.set_tooltip_text(Some("Gain in dB"));
+            let gain_spin = SpinButton::new(Some(&gain_adj), 0.5, 1);
+            gain_spin.set_width_chars(6);
+            let uses_gain = eq_kind_uses_gain(band.kind);
+            gain_scale.set_sensitive(uses_gain);
+            gain_spin.set_sensitive(uses_gain);
+            if !uses_gain {
+                gain_box.set_tooltip_text(Some("Low-pass and high-pass filters do not apply gain"));
+            }
+            gain_box.append(&gain_scale);
+            gain_box.append(&gain_spin);
+            self.col_gain.add_widget(&gain_box);
+
+            let remove_btn = Button::from_icon_name("list-remove-symbolic");
+            remove_btn.add_css_class("flat");
+            remove_btn.set_tooltip_text(Some("Remove band"));
+            self.col_remove.add_widget(&remove_btn);
+
+            {
+                let ed = self.clone();
+                let gs = gain_scale.clone();
+                let gsp = gain_spin.clone();
+                let gb = gain_box.clone();
+                kind_dd.connect_selected_notify(move |dd| {
+                    let kind = eq_kind_from_index(dd.selected());
+                    let has_gain = eq_kind_uses_gain(kind);
+                    gs.set_sensitive(has_gain);
+                    gsp.set_sensitive(has_gain);
+                    gb.set_tooltip_text(if has_gain {
+                        None
+                    } else {
+                        Some("Low-pass and high-pass filters do not apply gain")
+                    });
+                    if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
+                        b.kind = kind;
+                    }
+                    ed.sync_preset_dropdown();
+                });
+            }
+            {
+                let ed = self.clone();
+                freq_spin.connect_value_changed(move |sb| {
+                    if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
+                        b.freq_hz = sb.value();
+                    }
+                    ed.sync_preset_dropdown();
+                });
+            }
+            {
+                let ed = self.clone();
+                q_spin.connect_value_changed(move |sb| {
+                    if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
+                        b.q = sb.value();
+                    }
+                    ed.sync_preset_dropdown();
+                });
+            }
+            {
+                let ed = self.clone();
+                gain_adj.connect_value_changed(move |adj| {
+                    if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
+                        b.gain_db = adj.value();
+                    }
+                    ed.sync_preset_dropdown();
+                });
+            }
+            {
+                let ed = self.clone();
+                remove_btn.connect_clicked(move |_| {
+                    {
+                        let mut bands = ed.bands.borrow_mut();
+                        if idx < bands.len() {
+                            bands.remove(idx);
+                        }
+                    }
+                    ed.sync_preset_dropdown();
+                    ed.rebuild();
+                });
+            }
+
+            row.append(&kind_dd);
+            row.append(&freq_spin);
+            row.append(&q_spin);
+            row.append(&gain_box);
+            row.append(&remove_btn);
+            rows_box.append(&row);
+        }
+    }
+}
+
 fn open_settings(rc: Rc<RefCell<App>>) {
     let (cfg, main_window) = {
         let app = rc.borrow();
@@ -1331,13 +1561,16 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         .title("Settings")
         .transient_for(&main_window)
         .modal(true)
-        .default_width(460)
+        .default_width(640)
         .build();
 
     let dev_entry = Entry::builder()
         .text(&cfg.output_device)
-        .placeholder_text("hw:CARD=DAC,DEV=0 or default")
+        .placeholder_text("hw:CARD=DAC,DEV=0, pipewire, pulse, or default")
         .build();
+    dev_entry.set_tooltip_text(Some(
+        "ALSA device (hw:CARD=..., default), native PipeWire (pipewire or pipewire:<node>), or pulse",
+    ));
     let exclusive_btn = CheckButton::builder()
         .label("Exclusive mode (bit-perfect; falls back to shared if unavailable)")
         .active(cfg.exclusive)
@@ -1370,6 +1603,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     });
 
     let eq_bands_current = Rc::new(RefCell::new(cfg.eq_bands.clone()));
+    let eq_updating = Rc::new(Cell::new(false));
     let eq_model = StringList::new(&[
         "Flat",
         "Bass boost",
@@ -1378,30 +1612,55 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         "Custom",
     ]);
     let eq_dropdown = DropDown::new(Some(eq_model), None::<gtk4::Expression>);
-    eq_dropdown.set_selected(if cfg.eq_bands.is_empty() {
-        0
-    } else if cfg.eq_bands == eq_preset(1) {
-        1
-    } else if cfg.eq_bands == eq_preset(2) {
-        2
-    } else if cfg.eq_bands == eq_preset(3) {
-        3
-    } else {
-        4
-    });
+    eq_dropdown.set_selected(eq_preset_index(&cfg.eq_bands));
+
+    let eq_status = Label::new(None);
+    eq_status.add_css_class("dim-label");
+    eq_status.set_hexpand(true);
+    eq_status.set_xalign(1.0);
+
+    let eq_rows_box = GtkBox::new(Orientation::Vertical, 6);
+    eq_rows_box.set_margin_top(4);
+    eq_rows_box.set_margin_bottom(4);
+    eq_rows_box.set_margin_start(4);
+    eq_rows_box.set_margin_end(4);
+
+    let col_kind = SizeGroup::new(SizeGroupMode::Horizontal);
+    let col_freq = SizeGroup::new(SizeGroupMode::Horizontal);
+    let col_q = SizeGroup::new(SizeGroupMode::Horizontal);
+    let col_gain = SizeGroup::new(SizeGroupMode::Horizontal);
+    let col_remove = SizeGroup::new(SizeGroupMode::Horizontal);
+
+    let eq_editor = EqEditor {
+        rows_box: eq_rows_box.downgrade(),
+        bands: eq_bands_current.clone(),
+        preset_dropdown: eq_dropdown.clone(),
+        status_label: eq_status.clone(),
+        updating: eq_updating.clone(),
+        col_kind: col_kind.clone(),
+        col_freq: col_freq.clone(),
+        col_q: col_q.clone(),
+        col_gain: col_gain.clone(),
+        col_remove: col_remove.clone(),
+    };
+    eq_editor.rebuild();
+
     {
-        let bands_rc = eq_bands_current.clone();
+        let ed = eq_editor.clone();
         eq_dropdown.connect_selected_notify(move |dd| {
+            if ed.updating.get() {
+                return;
+            }
             let idx = dd.selected();
             if idx < 4 {
-                *bands_rc.borrow_mut() = eq_preset(idx);
+                *ed.bands.borrow_mut() = eq_preset(idx);
+                ed.rebuild();
             }
         });
     }
     let import_btn = Button::with_label("Import AutoEq…");
     {
-        let bands_rc = eq_bands_current.clone();
-        let eq_dd = eq_dropdown.clone();
+        let ed = eq_editor.clone();
         let win = window.clone();
         import_btn.connect_clicked(move |_| {
             let dialog = FileDialog::new();
@@ -1410,25 +1669,50 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             filter.set_name(Some("Text profiles"));
             filter.add_pattern("*.txt");
             dialog.set_default_filter(Some(&filter));
-            let bands_rc2 = bands_rc.clone();
-            let eq_dd2 = eq_dd.clone();
+            let ed2 = ed.clone();
             dialog.open(Some(&win), gtk4::gio::Cancellable::NONE, move |result| {
                 if let Ok(file) = result {
                     if let Some(path) = file.path() {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
-                            match muktosur_core::dsp::parse_autoeq(&text) {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => match muktosur_core::dsp::parse_autoeq(&text) {
                                 Ok(bands) => {
-                                    *bands_rc2.borrow_mut() = bands;
-                                    eq_dd2.set_selected(4);
+                                    *ed2.bands.borrow_mut() = bands;
+                                    ed2.sync_preset_dropdown();
+                                    ed2.rebuild();
                                 }
                                 Err(e) => {
-                                    eprintln!("muktosur: AutoEq import: {e}")
+                                    eprintln!("muktosur: AutoEq import: {e}");
+                                    ed2.status_label.set_text(&format!("Import error: {e}"));
                                 }
+                            },
+                            Err(e) => {
+                                eprintln!("muktosur: AutoEq read error: {e}");
+                                ed2.status_label.set_text(&format!("Read error: {e}"));
                             }
                         }
                     }
                 }
             });
+        });
+    }
+    let add_band_btn = Button::with_label("+ Add band");
+    {
+        let ed = eq_editor.clone();
+        add_band_btn.connect_clicked(move |_| {
+            ed.bands
+                .borrow_mut()
+                .push(EqBand::peaking(1000.0, 1.0, 0.0));
+            ed.sync_preset_dropdown();
+            ed.rebuild();
+        });
+    }
+    let clear_eq_btn = Button::with_label("Reset (Flat)");
+    {
+        let ed = eq_editor.clone();
+        clear_eq_btn.connect_clicked(move |_| {
+            ed.bands.borrow_mut().clear();
+            ed.sync_preset_dropdown();
+            ed.rebuild();
         });
     }
 
@@ -1446,7 +1730,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     vbox.set_margin_bottom(12);
     vbox.set_margin_start(12);
     vbox.set_margin_end(12);
-    vbox.append(&row("ALSA device", &dev_entry));
+    vbox.append(&row("Output device", &dev_entry));
     vbox.append(&exclusive_btn);
     vbox.append(&fades_btn);
     vbox.append(&row("ReplayGain", &rg_dropdown));
@@ -1461,6 +1745,46 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         eq_row.append(&eq_dropdown);
         eq_row.append(&import_btn);
         vbox.append(&eq_row);
+    }
+    {
+        let header = GtkBox::new(Orientation::Horizontal, 8);
+        header.set_margin_start(4);
+        header.set_margin_end(4);
+        let mk_hdr = |text: &str, sg: &SizeGroup| {
+            let lbl = Label::new(Some(text));
+            lbl.add_css_class("dim-label");
+            lbl.set_xalign(0.0);
+            sg.add_widget(&lbl);
+            lbl
+        };
+        let hk = mk_hdr("Type", &col_kind);
+        let hf = mk_hdr("Freq (Hz)", &col_freq);
+        let hq = mk_hdr("Q", &col_q);
+        let hg = mk_hdr("Gain (dB)", &col_gain);
+        hg.set_hexpand(true);
+        let hr = mk_hdr("", &col_remove);
+        header.append(&hk);
+        header.append(&hf);
+        header.append(&hq);
+        header.append(&hg);
+        header.append(&hr);
+        vbox.append(&header);
+
+        let eq_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .min_content_height(140)
+            .max_content_height(240)
+            .vexpand(true)
+            .child(&eq_rows_box)
+            .build();
+        vbox.append(&eq_scroll);
+
+        let eq_actions = GtkBox::new(Orientation::Horizontal, 8);
+        eq_actions.append(&add_band_btn);
+        eq_actions.append(&clear_eq_btn);
+        eq_actions.append(&eq_status);
+        vbox.append(&eq_actions);
     }
 
     let buttons = GtkBox::new(Orientation::Horizontal, 6);
@@ -1992,4 +2316,36 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
 
 fn db_to_gain_pub(db: f64) -> f64 {
     muktosur_core::dsp::db_to_gain(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eq_preset_index_matches_builtins_and_custom() {
+        assert_eq!(eq_preset_index(&[]), 0);
+        for idx in 1..=3 {
+            assert_eq!(eq_preset_index(&eq_preset(idx)), idx);
+        }
+        assert_eq!(eq_preset_index(&[EqBand::peaking(1000.0, 1.0, 3.0)]), 4);
+    }
+
+    #[test]
+    fn eq_kind_roundtrips_and_gain_flag() {
+        for kind in [
+            EqBandKind::Peaking,
+            EqBandKind::LowShelf,
+            EqBandKind::HighShelf,
+            EqBandKind::LowPass,
+            EqBandKind::HighPass,
+        ] {
+            assert_eq!(eq_kind_from_index(eq_kind_to_index(kind)), kind);
+        }
+        assert!(eq_kind_uses_gain(EqBandKind::Peaking));
+        assert!(eq_kind_uses_gain(EqBandKind::LowShelf));
+        assert!(eq_kind_uses_gain(EqBandKind::HighShelf));
+        assert!(!eq_kind_uses_gain(EqBandKind::LowPass));
+        assert!(!eq_kind_uses_gain(EqBandKind::HighPass));
+    }
 }

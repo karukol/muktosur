@@ -8,3 +8,5 @@ pub mod output;
 pub mod output_alsa;
 #[cfg(feature = "pulse")]
 pub mod output_pulse;
+#[cfg(feature = "pipewire")]
+pub mod output_pipewire;

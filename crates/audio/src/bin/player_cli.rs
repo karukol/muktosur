@@ -1,6 +1,6 @@
 //! Interactive Phase 1/2 transport test driver.
 //!
-//!   player_cli <audio-file> [more-files...] [--out alsa:<device>|null]
+//!   player_cli <audio-file> [more-files...] [--out alsa:<dev>|pipewire:[<target>]|pulse:|raw:<path>|null]
 //!
 //! With multiple files they form a queue and advance gaplessly when
 //! formats match; ALSA output is reopened only on format changes.
@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use muktosur_audio::decode::SymphoniaDecoder;
 use muktosur_audio::engine::{Player, PlayerConfig};
-#[cfg(any(feature = "alsa", feature = "pulse"))]
+#[cfg(any(feature = "alsa", feature = "pulse", feature = "pipewire"))]
 use muktosur_audio::output::DualOutputFactory;
 use muktosur_audio::output::{FileOutput, NullOutput};
 use muktosur_core::dsp::ReplayGainMode;
@@ -29,6 +29,21 @@ fn make_player(
     if let Some(path) = out_arg.strip_prefix("raw:") {
         let out = FileOutput::create(Path::new(path), info.channels.max(1))?;
         return Ok(Player::with_config(Box::new(out), config));
+    }
+    if out_arg == "pipewire" || out_arg.starts_with("pipewire:") {
+        #[cfg(feature = "pipewire")]
+        {
+            return Ok(Player::with_factory(
+                Box::new(DualOutputFactory::new(out_arg, false)),
+                config,
+            ));
+        }
+        #[cfg(not(feature = "pipewire"))]
+        {
+            return Err(
+                "PipeWire output needs --features pipewire (and libpipewire-0.3-dev)".into(),
+            );
+        }
     }
     if out_arg.starts_with("pulse:") {
         #[cfg(feature = "pulse")]
@@ -87,7 +102,10 @@ fn main() -> ExitCode {
         }
     }
     if paths.is_empty() {
-        eprintln!("usage: player_cli <audio-file> [more-files...] [--out alsa:<device>|null]");
+        eprintln!(
+            "usage: player_cli <audio-file> [more-files...] \
+             [--out alsa:<dev>|pipewire:[<target>]|pulse:|raw:<path>|null]"
+        );
         return ExitCode::from(2);
     }
 

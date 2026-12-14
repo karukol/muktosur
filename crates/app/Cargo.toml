@@ -18,7 +18,7 @@ gui = ["dep:gtk4"]
 
 [dependencies]
 muktosur-core = { path = "../core" }
-muktosur-audio = { path = "../audio", features = ["alsa", "pulse", "opus", "wavpack"] }
+muktosur-audio = { path = "../audio", features = ["alsa", "pulse", "pipewire", "opus", "wavpack"] }
 gtk4 = { version = "0.10", features = ["v4_14"], optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
@@ -40,6 +40,7 @@ depends = [
     "libgtk-4-1 (>= 4.14)",
     "libglib2.0-0t64",
     "libasound2t64",
+    "libpipewire-0.3-0t64",
     "libpulse0",
 ]
 changelog = "packaging/changelog.Debian"

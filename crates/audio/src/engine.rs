@@ -217,6 +217,7 @@ struct Shared {
     rg_settings: Mutex<(ReplayGainMode, f64)>,
     output_rate: AtomicU64,
     output_bit_perfect: AtomicBool,
+    output_backend: Mutex<Option<&'static str>>,
     play_generation: AtomicU64,
     eq_config: Mutex<(Vec<EqBand>, Option<CrossfeedConfig>)>,
     eq_generation: AtomicU64,
@@ -257,6 +258,7 @@ impl Shared {
             rg_settings: Mutex::new((rg_mode, rg_preamp_db)),
             output_rate: AtomicU64::new(0),
             output_bit_perfect: AtomicBool::new(false),
+            output_backend: Mutex::new(None),
             play_generation: AtomicU64::new(0),
             eq_config: Mutex::new((Vec::new(), None)),
             eq_generation: AtomicU64::new(0),
@@ -834,22 +836,24 @@ fn decode_thread(
                             Err(e) => {
                                 production_finished = true;
                                 shared.decode_eof.store(true, Ordering::SeqCst);
-                                shared.gapless_loading.store(false, Ordering::SeqCst);
                                 let _ = evt_tx.send(DecodeEvent::Failed {
                                     msg: e.to_string(),
                                     epoch: seen_epoch,
                                 });
+                                // Clear after queuing Failed so controller_thread
+                                // drains the error before checking playback_finished.
+                                shared.gapless_loading.store(false, Ordering::SeqCst);
                             }
                         }
                     }
                     Err(e) => {
                         production_finished = true;
                         shared.decode_eof.store(true, Ordering::SeqCst);
-                        shared.gapless_loading.store(false, Ordering::SeqCst);
                         let _ = evt_tx.send(DecodeEvent::Failed {
                             msg: e.to_string(),
                             epoch: seen_epoch,
                         });
+                        shared.gapless_loading.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -1182,6 +1186,9 @@ impl OutputSink {
         }
         shared.output_rate.store(0, Ordering::SeqCst);
         shared.output_bit_perfect.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = shared.output_backend.lock() {
+            *slot = None;
+        }
     }
 
     fn handle_write_error(
@@ -1243,6 +1250,7 @@ impl OutputSink {
                     let out_ch = new_out.channels();
                     let out_bits = new_out.bits_per_sample();
                     let bp = new_out.is_bit_perfect();
+                    let backend = new_out.backend_name();
                     if let Ok(mut slot) = shared.opened_format.lock() {
                         *slot = Some(OpenedFormat {
                             source_rate: info.sample_rate,
@@ -1253,12 +1261,18 @@ impl OutputSink {
                     }
                     shared.output_rate.store(out_rate as u64, Ordering::SeqCst);
                     shared.output_bit_perfect.store(bp, Ordering::SeqCst);
+                    if let Ok(mut slot) = shared.output_backend.lock() {
+                        *slot = Some(backend);
+                    }
                     self.current = Some(new_out);
                     true
                 }
                 Err(e) => {
                     shared.output_rate.store(0, Ordering::SeqCst);
                     shared.output_bit_perfect.store(false, Ordering::SeqCst);
+                    if let Ok(mut slot) = shared.output_backend.lock() {
+                        *slot = None;
+                    }
                     shared.set_error(e.to_string());
                     false
                 }
@@ -1266,6 +1280,9 @@ impl OutputSink {
             None => {
                 shared.output_rate.store(0, Ordering::SeqCst);
                 shared.output_bit_perfect.store(false, Ordering::SeqCst);
+                if let Ok(mut slot) = shared.output_backend.lock() {
+                    *slot = None;
+                }
                 shared.set_error(format!(
                     "track format ({} Hz/{} ch/{}-bit) differs from the fixed \
                      output; reopening requires Player::with_factory",
@@ -1489,6 +1506,9 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
         shared
             .output_bit_perfect
             .store(o.is_bit_perfect(), Ordering::SeqCst);
+        if let Ok(mut slot) = shared.output_backend.lock() {
+            *slot = Some(o.backend_name());
+        }
     }
 
     loop {
@@ -1797,6 +1817,7 @@ fn controller_thread(
     let mut queue: Vec<QueueItem> = Vec::new();
     let mut current_idx: usize = 0;
     let mut current_epoch: u64 = 0;
+    let mut track_active = false;
 
     macro_rules! handle_decode_event {
         ($evt:expr) => {
@@ -1812,15 +1833,45 @@ fn controller_thread(
                 }
                 DecodeEvent::Failed { msg, epoch } => {
                     if epoch == current_epoch {
-                        eprintln!("player: {msg}");
-                        shared.set_last_error(msg);
-                        shared.paused.store(false, Ordering::SeqCst);
-                        let _ = dec_tx.send(DecodeCommand::SetPaused(false));
-                        state = PlayerState::Stopped;
+                        if state != PlayerState::Stopped && current_idx + 1 < queue.len() {
+                            eprintln!(
+                                "player: {msg} (skipping failed track {})",
+                                current_idx + 1
+                            );
+                            current_idx += 1;
+                            if state == PlayerState::Playing && track_active {
+                                shared.playback_finished.store(false, Ordering::SeqCst);
+                                shared.gapless_loading.store(true, Ordering::SeqCst);
+                                let _ = dec_tx.send(DecodeCommand::LoadGapless {
+                                    path: queue[current_idx].path.clone(),
+                                    index: current_idx,
+                                    epoch: current_epoch,
+                                    start: queue[current_idx].start,
+                                    end: queue[current_idx].end,
+                                });
+                            } else {
+                                track_active = false;
+                                current_epoch = start_track(
+                                    &shared,
+                                    &dec_tx,
+                                    queue[current_idx].clone(),
+                                    current_idx,
+                                );
+                                state = PlayerState::Playing;
+                            }
+                        } else {
+                            eprintln!("player: {msg}");
+                            shared.set_last_error(msg);
+                            shared.paused.store(false, Ordering::SeqCst);
+                            let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+                            track_active = false;
+                            state = PlayerState::Stopped;
+                        }
                     }
                 }
                 DecodeEvent::Loaded { info, epoch } => {
                     if epoch == current_epoch {
+                        track_active = true;
                         if let Ok(mut slot) = shared.current_info.lock() {
                             *slot = Some(info);
                         }
@@ -1858,6 +1909,7 @@ fn controller_thread(
                         queue.clear();
                         queue.push(QueueItem::from(path));
                         current_idx = 0;
+                        track_active = false;
                         current_epoch = start_track(&shared, &dec_tx, queue[0].clone(), 0);
                         state = PlayerState::Playing;
                     }
@@ -1866,6 +1918,7 @@ fn controller_thread(
                             shared.clear_last_error();
                             queue = paths;
                             current_idx = 0;
+                            track_active = false;
                             current_epoch = start_track(&shared, &dec_tx, queue[0].clone(), 0);
                             state = PlayerState::Playing;
                         }
@@ -1878,6 +1931,7 @@ fn controller_thread(
                             shared.clear_last_error();
                             queue = paths;
                             current_idx = index;
+                            track_active = false;
                             shared.playback_finished.store(false, Ordering::SeqCst);
                             shared.decode_eof.store(false, Ordering::SeqCst);
                             shared.gapless_loading.store(false, Ordering::SeqCst);
@@ -1919,6 +1973,7 @@ fn controller_thread(
                             shared.clear_last_error();
                             queue = paths;
                             current_idx = index;
+                            track_active = false;
                             current_epoch = start_track(&shared, &dec_tx, queue[index].clone(), index);
                             state = PlayerState::Playing;
                         }
@@ -1926,6 +1981,7 @@ fn controller_thread(
                     Ok(PlayerCommand::Restart) => {
                         if !queue.is_empty() {
                             shared.clear_last_error();
+                            track_active = false;
                             current_epoch = start_track(
                                 &shared,
                                 &dec_tx,
@@ -1939,6 +1995,7 @@ fn controller_thread(
                         if current_idx + 1 < queue.len() {
                             shared.clear_last_error();
                             current_idx += 1;
+                            track_active = false;
                             current_epoch = start_track(&shared, &dec_tx, queue[current_idx].clone(), current_idx);
                             state = PlayerState::Playing;
                         }
@@ -1947,6 +2004,7 @@ fn controller_thread(
                         if !queue.is_empty() {
                             shared.clear_last_error();
                             current_idx = current_idx.saturating_sub(1);
+                            track_active = false;
                             current_epoch = start_track(&shared, &dec_tx, queue[current_idx].clone(), current_idx);
                             state = PlayerState::Playing;
                         }
@@ -1983,6 +2041,7 @@ fn controller_thread(
                     }
                     Ok(PlayerCommand::Stop) => {
                         shared.clear_last_error();
+                        track_active = false;
                         shared.playback_finished.store(false, Ordering::SeqCst);
                         shared.decode_eof.store(false, Ordering::SeqCst);
                         shared.gapless_loading.store(false, Ordering::SeqCst);
@@ -2234,6 +2293,15 @@ impl Player {
     /// hidden conversions (ALSA `hw:`), as opposed to shared mode.
     pub fn output_is_bit_perfect(&self) -> bool {
         self.shared.output_bit_perfect.load(Ordering::SeqCst)
+    }
+    /// Active output backend label (`"ALSA"`, `"PipeWire"`, `"PulseAudio"`),
+    /// or `None` when no output is open.
+    pub fn output_backend(&self) -> Option<&'static str> {
+        self.shared
+            .output_backend
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
     }
     pub fn next(&self) {
         let _ = self.cmd_tx.send(PlayerCommand::Next);
@@ -3621,5 +3689,137 @@ mod tests {
         assert_eq!(recorded.lock().unwrap().len(), 48_000 * 2);
         player.shutdown();
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn skip_on_error_advances_past_bad_initial_tracks() {
+        let missing = PathBuf::from("/nonexistent/muktosur-skip-0.wav");
+        let corrupt = std::env::temp_dir().join(format!(
+            "muktosur-test-{}-corrupt_init.wav",
+            std::process::id()
+        ));
+        std::fs::write(&corrupt, b"not a valid audio container").unwrap();
+        let good = write_temp_wav(16_000, "skip_init_good");
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = test_player(Box::new(rec_out));
+        player.play_queue(vec![missing, corrupt.clone(), good.clone()]);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "should skip bad initial tracks and finish good track (state={:?}, err={:?})",
+            player.state(),
+            player.last_error()
+        );
+        assert!(player.last_error().is_none());
+        assert_eq!(player.current_index(), Some(2));
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 16_000 * 2);
+        for (i, &v) in rec.iter().enumerate() {
+            assert_eq!(v, expected_i32(i), "sample {i}");
+        }
+        player.shutdown();
+        std::fs::remove_file(&corrupt).ok();
+        std::fs::remove_file(&good).ok();
+    }
+
+    #[test]
+    fn skip_on_error_advances_gaplessly_past_bad_middle_track() {
+        let t0 = write_temp_wav(16_000, "skip_mid_0");
+        let bad1 = PathBuf::from("/nonexistent/muktosur-skip-mid-1.wav");
+        let t2 = write_temp_wav(16_000, "skip_mid_2");
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = test_player(Box::new(rec_out));
+        player.play_queue(vec![t0.clone(), bad1, t2.clone()]);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "should skip missing middle track gaplessly (state={:?}, err={:?})",
+            player.state(),
+            player.last_error()
+        );
+        assert!(player.last_error().is_none());
+        assert_eq!(player.current_index(), Some(2));
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 32_000 * 2);
+        for (i, &v) in rec.iter().enumerate() {
+            let local = i % (16_000 * 2);
+            assert_eq!(v, expected_i32(local), "sample {i}");
+        }
+        player.shutdown();
+        std::fs::remove_file(&t0).ok();
+        std::fs::remove_file(&t2).ok();
+    }
+
+    #[test]
+    fn skip_on_error_next_advances_past_bad_track() {
+        let t0 = write_temp_wav(48_000, "skip_next_0");
+        let bad1 = PathBuf::from("/nonexistent/muktosur-skip-next-1.wav");
+        let t2 = write_temp_wav(16_000, "skip_next_2");
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_out = RecordingOutput {
+            recorded: Arc::clone(&recorded),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        let player = test_player(Box::new(rec_out));
+        player.play_queue(vec![t0.clone(), bad1, t2.clone()]);
+        // Wait until track 0 is actively playing before skipping via next().
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        player.next();
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "next() onto broken track should skip to playable track (state={:?}, err={:?})",
+            player.state(),
+            player.last_error()
+        );
+        assert!(player.last_error().is_none());
+        assert_eq!(player.current_index(), Some(2));
+        player.shutdown();
+        std::fs::remove_file(&t0).ok();
+        std::fs::remove_file(&t2).ok();
+    }
+
+    #[test]
+    fn skip_on_error_stops_with_error_when_all_tracks_fail() {
+        let missing = PathBuf::from("/nonexistent/muktosur-skip-all-0.wav");
+        let corrupt = std::env::temp_dir().join(format!(
+            "muktosur-test-{}-corrupt_all.wav",
+            std::process::id()
+        ));
+        std::fs::write(&corrupt, b"invalid wav data").unwrap();
+
+        let player = test_player(Box::new(NullOutput::new(2)));
+        player.play_queue(vec![missing, corrupt.clone()]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (player.last_error().is_none() || player.state() != PlayerState::Stopped)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(player.state(), PlayerState::Stopped);
+        assert_eq!(player.current_index(), Some(1));
+        assert!(player.last_error().is_some());
+        player.shutdown();
+        std::fs::remove_file(&corrupt).ok();
     }
 }

@@ -86,6 +86,20 @@ fn try_open(
         ));
     }
     let got_rate = current.get_rate().map_err(|e| e.to_string())?;
+    if let (Ok(buf_frames), Ok(period_frames)) =
+        (current.get_buffer_size(), current.get_period_size())
+    {
+        if buf_frames > 1 && period_frames > 0 {
+            if let Ok(sw) = pcm.sw_params_current() {
+                // Cushion startup against an underrun when the first write is a
+                // partial chunk smaller than one period.
+                let start = period_frames.min(buf_frames / 2).max(1);
+                if sw.set_start_threshold(start).is_ok() {
+                    let _ = pcm.sw_params(&sw);
+                }
+            }
+        }
+    }
     drop(current);
     drop(hw);
     Ok((pcm, got_rate))
@@ -580,6 +594,10 @@ impl Output for AlsaOutput {
     fn is_released(&self) -> bool {
         self.released()
     }
+
+    fn backend_name(&self) -> &'static str {
+        "ALSA"
+    }
 }
 
 impl Drop for AlsaOutput {
@@ -590,6 +608,11 @@ impl Drop for AlsaOutput {
             // stalling up to ~100 ms in `pcm.drain()`.
             let _ = self.pcm.drop();
         } else {
+            // Ensure very short streams (< start_threshold) still start before
+            // draining their buffered tail.
+            if self.frames > 0 && matches!(self.pcm.state(), alsa::pcm::State::Prepared) {
+                let _ = self.pcm.start();
+            }
             // Play out whatever is buffered instead of cutting the tail.
             let _ = self.pcm.drain();
         }

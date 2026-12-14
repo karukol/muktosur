@@ -138,6 +138,10 @@ impl Output for PulseOutput {
         self.bits
     }
     // is_bit_perfect() stays false (trait default).
+
+    fn backend_name(&self) -> &'static str {
+        "PulseAudio"
+    }
 }
 
 impl Drop for PulseOutput {
