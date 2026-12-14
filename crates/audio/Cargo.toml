@@ -13,6 +13,7 @@ alsa = ["dep:alsa", "dep:zbus"]
 pulse = ["dep:libpulse-binding"]
 # Native PipeWire backend; needs libpipewire-0.3-dev and libclang-dev
 pipewire = ["dep:pipewire"]
+pipewire-0_3_49 = ["pipewire/v0_3_49"]
 # Opus (Ogg) via the sister symphonia-opus pure-Rust decoder
 opus = ["dep:symphonia-opus"]
 # WavPack via the sister symphonia-codec-wavpack decoder
@@ -39,7 +40,8 @@ rubato = "5"
 audioadapter-buffers = "5"
 zbus = { version = "6", optional = true }
 libpulse-binding = { version = "2", optional = true }
-pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
+pipewire = { version = "0.10", optional = true }
+lofty = "0.24"
 symphonia-opus = { version = "0.1", optional = true }
 symphonia-codec-wavpack = { version = "0.1", optional = true }
 alsa = { version = "0.10", optional = true }

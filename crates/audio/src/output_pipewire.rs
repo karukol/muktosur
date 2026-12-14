@@ -326,10 +326,10 @@ fn pw_thread(
         *pw::keys::APP_NAME => "Muktosur",
         *pw::keys::NODE_NAME => "muktosur",
         *pw::keys::NODE_DESCRIPTION => "Muktosur",
-        *pw::keys::NODE_RATE => format!("1/{rate}"),
+        "node.rate" => format!("1/{rate}"),
     };
     if let Some(t) = target {
-        props.insert(*pw::keys::TARGET_OBJECT, t);
+        props.insert("target.object", t);
     }
 
     let stream = match StreamRc::new(core.clone(), "muktosur", props) {
@@ -434,7 +434,10 @@ fn pw_thread(
                 let Some(mut buffer) = stream.dequeue_buffer() else {
                     return;
                 };
+                #[cfg(feature = "pipewire-0_3_49")]
                 let requested = buffer.requested() as usize;
+                #[cfg(not(feature = "pipewire-0_3_49"))]
+                let requested = 0usize;
                 let mut ud = st.borrow_mut();
                 let stride = ud.stride;
                 let datas = buffer.datas_mut();

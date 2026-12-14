@@ -40,11 +40,11 @@ mod imp {
     pub struct TrackObject {
         #[property(get, set, construct_only)]
         pub path: RefCell<String>,
-        #[property(get, set, construct_only)]
+        #[property(get, set)]
         pub title: RefCell<String>,
-        #[property(get, set, construct_only)]
+        #[property(get, set)]
         pub artist: RefCell<String>,
-        #[property(get, set, construct_only)]
+        #[property(get, set)]
         pub album: RefCell<String>,
         #[property(get, set, construct_only)]
         pub duration_text: RefCell<String>,
@@ -58,6 +58,8 @@ mod imp {
         /// 0 = open-ended (no CUE bound).
         #[property(get, set, construct_only)]
         pub cue_end: Cell<u64>,
+        #[property(get, set)]
+        pub playing: Cell<bool>,
     }
 
     #[glib::object_subclass]

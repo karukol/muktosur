@@ -202,6 +202,24 @@ impl Biquad {
         Some((2.0 * std::f64::consts::PI * freq_hz / sample_rate, q))
     }
 
+    pub fn magnitude_db(&self, sample_rate: f64, freq_hz: f64) -> f64 {
+        if sample_rate <= 0.0 || freq_hz <= 0.0 {
+            return 0.0;
+        }
+        let w =
+            std::f64::consts::TAU * freq_hz.clamp(1.0, sample_rate * 0.499) / sample_rate;
+        let (sin_w, cos_w) = w.sin_cos();
+        let cos_2w = 2.0 * cos_w * cos_w - 1.0;
+        let sin_2w = 2.0 * sin_w * cos_w;
+        let num_re = self.b0 + self.b1 * cos_w + self.b2 * cos_2w;
+        let num_im = -(self.b1 * sin_w + self.b2 * sin_2w);
+        let den_re = 1.0 + self.a1 * cos_w + self.a2 * cos_2w;
+        let den_im = -(self.a1 * sin_w + self.a2 * sin_2w);
+        let den_sq = (den_re * den_re + den_im * den_im).max(1e-24);
+        let mag_sq = ((num_re * num_re + num_im * num_im) / den_sq).max(1e-24);
+        10.0 * mag_sq.log10()
+    }
+
     fn from_coeffs(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
         if !a0.is_finite() || a0.abs() < 1e-12 {
             return Self::identity();
@@ -462,8 +480,13 @@ impl Crossfeed {
     }
 }
 
-/// Parse an AutoEq-style parametric EQ text profile:
-/// `Filter N: ON|OFF PK|HS|LS|LP|HP Fc <f> Hz Gain <g> dB Q <q>`.
+/// Parse an AutoEq profile:
+/// - ParametricEQ (`Filter N: ON|OFF PK|HS|LS|LP|HP Fc <f> Hz Gain <g> dB Q <q>`),
+/// - GraphicEQ (`GraphicEQ: f1 g1; f2 g2; ...`), or
+/// - Measured / target curve CSV/TSV (`frequency,raw,target,equalization` or `freq,gain_db`).
+///
+/// Graphic and measured target curves are fitted onto log-spaced peaking filters
+/// compensating for biquad skirt overlap.
 pub fn parse_autoeq(text: &str) -> Result<Vec<EqBand>, String> {
     let mut bands = Vec::new();
     for line in text.lines() {
@@ -510,10 +533,184 @@ pub fn parse_autoeq(text: &str) -> Result<Vec<EqBand>, String> {
             gain_db: num_after("Gain"),
         });
     }
-    if bands.is_empty() {
-        return Err("no EQ filters found in AutoEq profile".to_string());
+    if !bands.is_empty() {
+        return Ok(bands);
     }
-    Ok(bands)
+    let points = parse_measured_curve(text)?;
+    Ok(fit_curve_to_bands(&points))
+}
+
+fn parse_measured_curve(text: &str) -> Result<Vec<(f64, f64)>, String> {
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    // 1. Check GraphicEQ: f1 g1; f2 g2; ...
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest_idx) = lower.find("graphiceq:") {
+            let after = &trimmed[rest_idx + "graphiceq:".len()..];
+            for entry in after.split(';') {
+                let mut nums = entry
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f64>().ok());
+                if let (Some(f), Some(g)) = (nums.next(), nums.next()) {
+                    if f.is_finite() && f > 0.0 && g.is_finite() {
+                        points.push((f, g));
+                    }
+                }
+            }
+        }
+    }
+    if points.len() >= 2 {
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        return Ok(points);
+    }
+    points.clear();
+
+    // 2. AutoEq / squig CSV, TSV, or plain 2-column frequency/gain rows.
+    let mut freq_col = 0usize;
+    let mut eq_col: Option<usize> = None;
+    let mut raw_col: Option<usize> = None;
+    let mut target_col: Option<usize> = None;
+    let mut saw_header = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let cols: Vec<&str> = if line.contains(',') {
+            line.split(',').map(str::trim).collect()
+        } else if line.contains('\t') {
+            line.split('\t').map(str::trim).collect()
+        } else if line.contains(';') {
+            line.split(';').map(str::trim).collect()
+        } else {
+            line.split_whitespace().collect()
+        };
+        if cols.len() < 2 {
+            continue;
+        }
+        // Detect named AutoEq CSV headers cleanly.
+        if cols[0].parse::<f64>().is_err() {
+            if !saw_header {
+                for (i, name) in cols.iter().enumerate() {
+                    match name.to_ascii_lowercase().as_str() {
+                        "frequency" | "freq" | "freq_hz" | "hz" => freq_col = i,
+                        "equalization" | "eq" | "gain" | "gain_db" => eq_col = Some(i),
+                        "raw" | "measured" => raw_col = Some(i),
+                        "target" => target_col = Some(i),
+                        _ => {}
+                    }
+                }
+                saw_header = true;
+            }
+            continue;
+        }
+        let Ok(freq) = cols.get(freq_col).and_then(|s| s.parse::<f64>().ok()).ok_or(()) else {
+            continue;
+        };
+        if !freq.is_finite() || freq <= 0.0 {
+            continue;
+        }
+        let gain_opt = if let Some(ei) = eq_col {
+            cols.get(ei).and_then(|s| s.parse::<f64>().ok())
+        } else if let (Some(ri), Some(ti)) = (raw_col, target_col) {
+            match (
+                cols.get(ri).and_then(|s| s.parse::<f64>().ok()),
+                cols.get(ti).and_then(|s| s.parse::<f64>().ok()),
+            ) {
+                (Some(r), Some(t)) => Some(t - r),
+                _ => None,
+            }
+        } else {
+            cols.get(1).and_then(|s| s.parse::<f64>().ok())
+        };
+        if let Some(g) = gain_opt {
+            if g.is_finite() {
+                points.push((freq, g));
+            }
+        }
+    }
+
+    if points.len() < 2 {
+        return Err("no EQ filters or target curve points found in AutoEq profile".to_string());
+    }
+    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(points)
+}
+
+fn eval_curve_log(points: &[(f64, f64)], freq_hz: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    if freq_hz <= points[0].0 {
+        return points[0].1;
+    }
+    if freq_hz >= points[points.len() - 1].0 {
+        return points[points.len() - 1].1;
+    }
+    let idx = points.partition_point(|p| p.0 <= freq_hz);
+    let (f0, g0) = points[idx - 1];
+    let (f1, g1) = points[idx];
+    if (f1 - f0).abs() < 1e-12 || f0 <= 0.0 || f1 <= 0.0 {
+        return g0;
+    }
+    let t = (freq_hz.ln() - f0.ln()) / (f1.ln() - f0.ln());
+    g0 + t * (g1 - g0)
+}
+
+/// Fit dense measured/GraphicEQ `(freq_hz, gain_db)` points onto 15
+/// log-spaced ISO peaking filters (`Q = 2.0`), compensating for adjacent
+/// filter skirt overlap via iterative residual coordinate refinement.
+pub fn fit_curve_to_bands(points: &[(f64, f64)]) -> Vec<EqBand> {
+    const CENTERS: [f64; 15] = [
+        25.0, 40.0, 63.0, 100.0, 160.0, 250.0, 400.0, 630.0, 1000.0, 1600.0, 2500.0, 4000.0,
+        6300.0, 10000.0, 16000.0,
+    ];
+    const FIT_Q: f64 = 2.0;
+    const FIT_SR: f64 = 48_000.0;
+
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let min_f = points[0].0 * 0.85;
+    let max_f = points[points.len() - 1].0 * 1.15;
+    let freqs: Vec<f64> = CENTERS
+        .iter()
+        .copied()
+        .filter(|&f| f >= min_f && f <= max_f)
+        .collect();
+    let freqs = if freqs.is_empty() {
+        CENTERS.to_vec()
+    } else {
+        freqs
+    };
+    let targets: Vec<f64> = freqs
+        .iter()
+        .map(|&f| eval_curve_log(points, f).clamp(-24.0, 24.0))
+        .collect();
+    let mut gains = vec![0.0f64; freqs.len()];
+
+    for _ in 0..24 {
+        let filters: Vec<Biquad> = freqs
+            .iter()
+            .zip(gains.iter())
+            .map(|(&f, &g)| Biquad::peaking(FIT_SR, f, FIT_Q, g))
+            .collect();
+        for k in 0..freqs.len() {
+            let f_k = freqs[k];
+            let current_db: f64 = filters.iter().map(|b| b.magnitude_db(FIT_SR, f_k)).sum();
+            let err = targets[k] - current_db;
+            gains[k] = (gains[k] + 0.65 * err).clamp(-24.0, 24.0);
+        }
+    }
+
+    freqs
+        .into_iter()
+        .zip(gains)
+        .filter(|&(_, g)| g.abs() >= 0.05)
+        .map(|(f, g)| EqBand::peaking(f, FIT_Q, (g * 100.0).round() / 100.0))
+        .collect()
 }
 
 #[cfg(test)]
@@ -724,6 +921,42 @@ mod tests {
         assert_eq!(bands[0].q, 1.41);
         assert_eq!(bands[1].kind, EqBandKind::HighShelf);
         assert_eq!(bands[1].gain_db, -3.5);
+    }
+
+    #[test]
+    fn parses_graphiceq_and_measured_target_curves() {
+        // 1. GraphicEQ line (including negative bass dip and HF boost)
+        let graphic = "GraphicEQ: 25 -4.0; 100 -2.0; 1000 0.0; 4000 3.0; 10000 4.0; 16000 4.0";
+        let bands = parse_autoeq(graphic).unwrap();
+        assert!(!bands.is_empty());
+        let response_at = |f: f64| -> f64 {
+            bands
+                .iter()
+                .map(|b| b.biquad(48_000.0).magnitude_db(48_000.0, f))
+                .sum()
+        };
+        assert!(
+            (response_at(25.0) - (-4.0)).abs() < 0.8,
+            "25 Hz fitted response={}, expected ≈ -4.0",
+            response_at(25.0)
+        );
+        assert!(
+            (response_at(4000.0) - 3.0).abs() < 0.8,
+            "4 kHz fitted response={}, expected ≈ 3.0",
+            response_at(4000.0)
+        );
+
+        // 2. Measured AutoEq CSV with `raw` + `target` -> `target - raw` compensation
+        let csv = "frequency,raw,target\n25,95.0,100.0\n100,98.0,100.0\n1000,100.0,100.0\n6300,104.0,100.0\n16000,102.0,100.0\n";
+        let csv_bands = parse_autoeq(csv).unwrap();
+        let csv_resp = |f: f64| -> f64 {
+            csv_bands
+                .iter()
+                .map(|b| b.biquad(48_000.0).magnitude_db(48_000.0, f))
+                .sum()
+        };
+        assert!((csv_resp(25.0) - 5.0).abs() < 0.8);
+        assert!((csv_resp(6300.0) - (-4.0)).abs() < 0.8);
     }
 
     #[test]

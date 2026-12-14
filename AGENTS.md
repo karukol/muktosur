@@ -9,7 +9,7 @@ State: **v0.1.0-1, Phases 0–8 complete, installed on this machine**
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"   # rustup 1.100; NEVER apt cargo (1.75 too old)
-cargo test --workspace --all-features  # 58 unit tests (+2 ignored), clippy clean
+cargo test --workspace --all-features  # 70 unit tests (+5 ignored), clippy clean
 cargo run -p muktosur-app --features gui        # GUI app
 cargo deb -p muktosur-app --features gui        # rebuild .deb (release)
 cargo build -p muktosur-audio --features alsa,pulse,opus,wavpack --bin player_cli
@@ -30,19 +30,20 @@ already installed on Mint 22.3; plain `dpkg -i` suffices.
 | `crates/core/src/lib.rs` | `StreamInfo` (+ReplayGain fields), `SampleFormat` candidates/`pack_i32` |
 | `crates/core/src/dsp.rs` | gain/dither/`quantize_f64`, RG clamp, RBJ biquads, `ParametricEq`, `Crossfeed`, `parse_autoeq` |
 | `crates/audio/src/engine.rs` | `Player`: controller+decode+output threads, epoch flush, DSP staging, `QueueItem{path,start,end}`, rubato `ResamplerWrapper` |
-| `crates/audio/src/decode.rs` | `SymphoniaDecoder` streaming; MP4 trim (elst/iTunSMPB) + Opus preskip trim; `read_metadata`, `read_cover_art`; local registry/probe registration (opus/wavpack) |
+| `crates/audio/src/decode.rs` | `SymphoniaDecoder` streaming; MP4 trim (elst/iTunSMPB) + Opus preskip trim; ID3 parser + `lofty` metadata writer (`TagUpdate`, `write_metadata`), `read_metadata`, `read_cover_art`; local registry/probe registration (opus/wavpack) |
 | `crates/audio/src/output.rs` | `Output`/`OutputFactory` traits, `NullOutput`, `FileOutput`, shared `DualOutputFactory` |
 | `crates/audio/src/output_alsa.rs` | hw negotiation (exact→nearest rate+resample), ReserveDevice1 (zbus) |
+| `crates/audio/src/output_pipewire.rs` | native PipeWire backend, own loop thread (`pw::keys` + `v0_3_49` gated via `pipewire-0_3_49`) |
 | `crates/audio/src/output_pulse.rs` | shared-mode backend, own mainloop thread, bounded channel |
-| `crates/audio/src/library.rs` | CUE + M3U8 parsers/writer |
-| `crates/app/src/gui.rs` | window/tabs/ColumnView/tick/settings/export/covers |
-| `crates/app/src/track_object.rs` | TrackObject GObject (cue_start/cue_end props) |
+| `crates/audio/src/library.rs` | CUE (`INDEX 00` pregaps, multi-file) + M3U8 parsers/writer |
+| `crates/app/src/gui.rs` | headerbar/menu/strip/ColumnView/tabs/status badges/settings+EQ+tag dialogs/covers |
+| `crates/app/src/track_object.rs` | TrackObject GObject (`cue_start`/`cue_end`/`playing` props) |
 | `crates/app/src/mpris.rs` | tokio thread; engine via `Weak<Player>`, state via command channel |
 | `crates/app/src/config.rs` | TOML config, `#[serde(default)]` everywhere |
-| `crates/app/packaging/` | desktop, metainfo, icons, changelog (cargo-deb config in app Cargo.toml) |
+| `crates/app/packaging/` | desktop, metainfo, icons, changelog (cargo-deb config + distro variants in app Cargo.toml) |
 
-Features: audio `alsa`(+zbus), `pulse`, `opus`, `wavpack` (app enables all);
-app `gui` = gtk4 `v4_14`.
+Features: audio `alsa`(+zbus), `pulse`, `pipewire`(+`pipewire-0_3_49`), `opus`, `wavpack`;
+app default = `gtk4-modern` (`gtk4/v4_14`, `pipewire-0_3_49`) + `pipewire`, base `gtk4` = `v4_6`.
 
 ## Invariants — do not break
 
@@ -94,7 +95,9 @@ app `gui` = gtk4 `v4_14`.
 
 ## TODO (post-0.1.0, priority order)
 
-1. Broader .deb builds: Debian 13 (same binary likely), Ubuntu 22.04 /
-   Debian 12 (older container, gtk `v4_6`, `FileChooserNative`).
-2. Skip-on-error in queue; per-band EQ GUI editor; native PipeWire backend;
-   Flatpak (hw access caveats).
+1. Flatpak packaging (hardware access caveats).
+2. Refresh Podman container `.deb` builds (`ubuntu22`, `debian12`, `debian13`) when tagging next release.
+
+## Always Ask Clarifying Questions Interactively
+
+Whenever asking the user clarifying, design, scoping, or preference questions, always use the interactive multiple-choice question tool (`ask_question`) with concrete options instead of writing plain-text question lists.

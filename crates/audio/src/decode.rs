@@ -388,8 +388,7 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
         }
     }
 
-    // Symphonia's MP3 demuxer exposes no ID3 metadata; fill any gaps
-    // from ID3v2/v1 tags in a single pass.
+    // Fill any gaps from ID3v2/v1 or container tags via lofty (e.g. MP3 ID3 or WAV `id3 ` chunk).
     if title.is_none()
         || artist.is_none()
         || album.is_none()
@@ -418,6 +417,23 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
                 info.replaygain_peak = id3.rg_peak;
             }
         }
+        if title.is_none() || artist.is_none() || album.is_none() {
+            if let Ok(tf) = lofty::read_from_path(path) {
+                use lofty::file::TaggedFileExt;
+                use lofty::tag::Accessor;
+                if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+                    if title.is_none() {
+                        title = tag.title().map(|s| s.into_owned());
+                    }
+                    if artist.is_none() {
+                        artist = tag.artist().map(|s| s.into_owned());
+                    }
+                    if album.is_none() {
+                        album = tag.album().map(|s| s.into_owned());
+                    }
+                }
+            }
+        }
     }
 
     Ok(TrackMetadata {
@@ -427,6 +443,59 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
         duration_frames,
         info,
     })
+}
+
+/// Editable display tags for [`write_metadata`]. Empty strings or `None`
+/// remove the corresponding tag field; existing ReplayGain tags and embedded
+/// cover art are preserved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagUpdate {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+}
+
+fn apply_tag_update(tag: &mut lofty::tag::Tag, update: &TagUpdate) {
+    use lofty::tag::Accessor;
+    match update.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => tag.set_title(v.to_string()),
+        None => tag.remove_title(),
+    }
+    match update.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => tag.set_artist(v.to_string()),
+        None => tag.remove_artist(),
+    }
+    match update.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => tag.set_album(v.to_string()),
+        None => tag.remove_album(),
+    }
+}
+
+/// Persist updated display tags to `path`, preserving unrelated tags,
+/// ReplayGain fields, and embedded cover art.
+pub fn write_metadata(path: &Path, update: &TagUpdate) -> Result<()> {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::probe::Probe;
+    use lofty::tag::{Tag, TagType};
+
+    let mut tagged_file = Probe::open(path)?.guess_file_type()?.read()?;
+    let primary_type = tagged_file.primary_tag_type();
+    if tagged_file.primary_tag_mut().is_none() {
+        tagged_file.insert_tag(Tag::new(primary_type));
+    }
+    if let Some(tag) = tagged_file.primary_tag_mut() {
+        apply_tag_update(tag, update);
+    }
+    // Keep any existing ID3v1 tag in sync so ID3v1 fallback never surfaces
+    // stale deleted/overwritten values.
+    if primary_type != TagType::Id3v1 {
+        if let Some(id3v1) = tagged_file.tag_mut(TagType::Id3v1) {
+            apply_tag_update(id3v1, update);
+        }
+    }
+    tagged_file.save_to_path(path, WriteOptions::default())?;
+    Ok(())
 }
 
 /// Decode an entire file, counting frames (Phase 0 probe tool).
@@ -1388,5 +1457,120 @@ mod tests {
         let bytes = vec![b'I', b'D', b'3', 3, 0, 0, 0x7f, 0x7f, 0x7f, 0x7f];
         let tags = parse_id3(&mut Cursor::new(bytes));
         assert!(tags.title.is_none() && tags.cover.is_none());
+    }
+
+    #[test]
+    fn write_metadata_roundtrips_wav_tags() {
+        let mut wav = Vec::new();
+        let data = vec![0u8; 4096];
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        let path = std::env::temp_dir().join(format!(
+            "muktosur-tag-test-{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, &wav).unwrap();
+
+        write_metadata(
+            &path,
+            &TagUpdate {
+                title: Some("Edited Title".to_string()),
+                artist: Some("Edited Artist".to_string()),
+                album: Some("Edited Album".to_string()),
+            },
+        )
+        .unwrap();
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Edited Title"));
+        assert_eq!(meta.artist.as_deref(), Some("Edited Artist"));
+        assert_eq!(meta.album.as_deref(), Some("Edited Album"));
+
+        // Removing a field clears it cleanly on re-read.
+        write_metadata(
+            &path,
+            &TagUpdate {
+                title: Some("Kept Title".to_string()),
+                artist: None,
+                album: Some(String::new()),
+            },
+        )
+        .unwrap();
+        let meta2 = read_metadata(&path).unwrap();
+        assert_eq!(meta2.title.as_deref(), Some("Kept Title"));
+        assert_eq!(meta2.artist, None);
+        assert_eq!(meta2.album, None);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg binary"]
+    fn write_metadata_preserves_flac_cover_art_and_replaygain() {
+        let dir = std::env::temp_dir().join(format!("muktosur-tag-flac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("cover.png");
+        let flac = dir.join("track.flac");
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-y", "-f", "lavfi", "-i", "color=c=teal:s=16x16", "-frames:v", "1"])
+            .arg(&png)
+            .output()
+            .expect("ffmpeg present");
+        assert!(status.status.success());
+        let status2 = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.2",
+                "-i",
+            ])
+            .arg(&png)
+            .args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c:v",
+                "copy",
+                "-disposition:v",
+                "attached_pic",
+                "-metadata",
+                "REPLAYGAIN_TRACK_GAIN=-5.5 dB",
+            ])
+            .arg(&flac)
+            .output()
+            .expect("ffmpeg flac");
+        assert!(status2.status.success());
+
+        write_metadata(
+            &flac,
+            &TagUpdate {
+                title: Some("New FLAC Title".to_string()),
+                artist: Some("New FLAC Artist".to_string()),
+                album: Some("New FLAC Album".to_string()),
+            },
+        )
+        .unwrap();
+
+        let meta = read_metadata(&flac).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("New FLAC Title"));
+        assert_eq!(meta.artist.as_deref(), Some("New FLAC Artist"));
+        assert_eq!(meta.album.as_deref(), Some("New FLAC Album"));
+        assert!((meta.info.replaygain_track_db.unwrap() - (-5.5)).abs() < 0.01);
+        let art = read_cover_art(&flac).unwrap().expect("cover art preserved");
+        assert!(!art.data.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

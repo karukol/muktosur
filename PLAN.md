@@ -396,3 +396,29 @@ and `cargo run -p muktosur-app --features gui --bin spike_gtk_columns`.
 - Verified: 58 default workspace tests + 2 ignored tests (`cover_art_from_flac_with_attached_picture`,
   `snd_aloop_bit_perfect_gapless_capture`) pass, `clippy --all-targets -D warnings` clean,
   and `.deb` rebuilt (`target/debian/muktosur_0.1.0-1_amd64.deb`).
+
+### Queue skip-on-error, PipeWire, EQ/AutoEq, Tag editor, multi-distro & UI polish (2026-12-14)
+
+- Engine & backends (`engine.rs`, `output.rs`, `output_pipewire.rs`): skip-on-error
+  advances gaplessly past unplayable queued tracks (`max_consecutive` guard); added native
+  PipeWire backend (`pipewire` / `pipewire:<node>`, optional `pipewire-0_3_49` requested-frames
+  hint, bounded ring/channel).
+- DSP, AutoEq & CUE (`dsp.rs`, `library.rs`, `decode.rs`): added per-band EQ GUI editor
+  (`EqBand` presets + add/remove/freq/Q/gain/kind rows), measured AutoEq GraphicEQ & target-curve
+  parser/fitter (`parse_autoeq` / `parse_target_curve`), multi-file CUE pregap (`INDEX 00`) handling,
+  and non-destructive metadata tag editing UI + `lofty` tag writer preserving FLAC ReplayGain and
+  cover art (`write_metadata`, `Ctrl+E`).
+- Cross-distro packaging & GTK 4.6 compatibility (`crates/app/Cargo.toml`, `gui.rs`,
+  `io.github.muktosur.Muktosur.metainfo.xml`): added homepage/VCS/bugtracker AppStream URLs
+  (`appstreamcli validate --no-net` passes), split `gtk4-modern` (`v4_14`) vs `v4_6` (`FileChooserNative`,
+  `set_selected`, `set_keep_aspect_ratio`, `load_from_data`), added `[package.metadata.deb.variants]`
+  for `ubuntu22`, `debian12`, and `debian13` (verified via Podman `dpkg -i` + `ldd` prior to final UI pass).
+- Minimal UI polish (`gui.rs`, `track_object.rs`): flat borderless headerbar icon buttons, centered
+  circular teal play/pause hero button, `⋯` action menu + right-click row `PopoverMenu`, fixed
+  `52x52` cover placeholder frame, unified `#14b8a6` seek/volume scales + clickable mute/0.0 dB
+  badge, `TrackObject::playing` `#`/icon column + active-title highlight, flattened `ColumnView` headers,
+  hidden single-tab `×` close button, empty-playlist drop overlay, split semantic status badge +
+  tabular telemetry footer, and card-grouped Settings/Tag/Rename dialogs.
+- Verified: 70 default workspace tests (18 core, 45 audio, 7 app) + 5 ignored audio/PipeWire/`snd-aloop`
+  tests pass, `clippy --workspace --all-targets -D warnings` clean in both `v4_6` and `v4_14` modes,
+  live `DISPLAY=:0` GUI verified via isolated D-Bus/MPRIS + screenshots, host `.deb` rebuilt and installed.

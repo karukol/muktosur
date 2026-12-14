@@ -2,20 +2,24 @@
 //! signal-path status bar, drag-and-drop, settings, MPRIS sync.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
+#[cfg(feature = "gtk4-modern")]
+use gtk4::{FileDialog, ListScrollFlags};
 use gtk4::{
     Adjustment, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColumnView,
-    ColumnViewColumn, CustomFilter, CustomSorter, DropDown, Entry, EventControllerKey, FileDialog,
-    FileFilter, FilterChange, FilterListModel, Label, ListScrollFlags, Notebook, Orientation,
-    PolicyType, Scale, ScrolledWindow, SearchEntry, SignalListItemFactory, SingleSelection,
-    SizeGroup, SizeGroupMode, SortListModel, SpinButton, StringList, Window,
+    ColumnViewColumn, CustomFilter, CustomSorter, DropDown, Entry, EventControllerKey, FileFilter,
+    FilterChange, FilterListModel, GestureClick, Image, Label, MenuButton, Notebook, Orientation,
+    Overflow, Overlay, PolicyType, PopoverMenu, Scale, ScrolledWindow, SearchEntry,
+    SignalListItemFactory, SingleSelection, SizeGroup, SizeGroupMode, SortListModel, SpinButton,
+    StringList, Window,
 };
-use muktosur_audio::decode::read_metadata;
+use muktosur_audio::decode::{read_metadata, write_metadata, TagUpdate};
 use muktosur_audio::engine::{Player, PlayerConfig, PlayerState};
 use muktosur_audio::output::DualOutputFactory;
 use muktosur_core::dsp::{CrossfeedConfig, EqBand, EqBandKind, ReplayGainMode};
@@ -27,35 +31,298 @@ use crate::track_object::{format_time, TrackData, TrackObject};
 
 const CSS: &str = r#"
 @define-color accent #14b8a6;
-headerbar { border-bottom: 1px solid alpha(currentColor, 0.12); }
-button { border-radius: 9px; padding: 5px 10px; }
-button.suggested-action { background: @accent; color: #ffffff; border-radius: 11px; padding: 6px 14px; }
-button.suggested-action:hover { background: shade(@accent, 0.9); }
+@define-color accent_bg_color #14b8a6;
+@define-color accent_color #14b8a6;
+
+headerbar {
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+    padding-top: 2px;
+    padding-bottom: 2px;
+}
+button {
+    border-radius: 9px;
+    padding: 5px 10px;
+}
+button.flat {
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    padding: 5px 7px;
+}
+button.flat:hover {
+    background: alpha(currentColor, 0.08);
+}
+button.flat:active {
+    background: alpha(currentColor, 0.14);
+}
+button.circular {
+    border-radius: 999px;
+    padding: 0;
+    min-width: 32px;
+    min-height: 32px;
+}
+button.play-hero {
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 999px;
+    padding: 0;
+    background: @accent;
+    color: #ffffff;
+    border: none;
+    box-shadow: 0 1px 3px alpha(#000000, 0.22);
+}
+button.play-hero:hover {
+    background: shade(@accent, 0.92);
+}
+button.play-hero:active {
+    background: shade(@accent, 0.84);
+}
+button.stop-subtle {
+    opacity: 0.65;
+    min-width: 28px;
+    min-height: 28px;
+}
+button.stop-subtle:hover {
+    opacity: 1.0;
+}
+button.suggested-action {
+    background: @accent;
+    color: #ffffff;
+    border: none;
+    border-radius: 9px;
+    padding: 6px 14px;
+}
+button.suggested-action:hover {
+    background: shade(@accent, 0.9);
+}
 /* Window controls keep native compact circles so the minimize /
    maximize / restore glyphs stay visually distinct. */
-windowcontrols button { padding: 0; min-width: 28px; min-height: 28px; border-radius: 999px; }
-entry, searchentry { border-radius: 9px; }
-.nowplaying-strip { border-bottom: 1px solid alpha(currentColor, 0.08); padding-bottom: 8px; }
-.nowplaying-title { font-weight: 700; font-size: 1.02em; }
-.nowplaying-artist { opacity: 0.65; font-size: 0.9em; }
-.nowplaying-cover { border-radius: 9px; }
-.time-label { font-variant-numeric: tabular-nums; }
-.statusbar { opacity: 0.75; font-size: 0.85em; border-top: 1px solid alpha(currentColor, 0.08); padding-top: 4px; }
-scale trough { border-radius: 999px; min-height: 4px; }
-scale slider { min-width: 13px; min-height: 13px; border-radius: 999px; }
-notebook > header tab { border-radius: 8px 8px 0 0; padding: 4px 10px; margin: 2px 2px 0 2px; }
-notebook > header tab:checked { background: alpha(currentColor, 0.08); }
+windowcontrols button {
+    padding: 0;
+    min-width: 28px;
+    min-height: 28px;
+    border-radius: 999px;
+}
+entry, searchentry {
+    border-radius: 9px;
+}
+entry > image.left, searchentry > image.left {
+    margin-right: 6px;
+}
+
+.nowplaying-strip {
+    padding: 6px 4px 10px 4px;
+}
+.nowplaying-cover-frame {
+    border-radius: 10px;
+    background: alpha(currentColor, 0.06);
+    border: 1px solid alpha(currentColor, 0.08);
+}
+.nowplaying-cover {
+    border-radius: 9px;
+}
+.nowplaying-title {
+    font-weight: 700;
+    font-size: 1.03em;
+}
+.nowplaying-artist {
+    opacity: 0.65;
+    font-size: 0.88em;
+}
+.time-label {
+    font-variant-numeric: tabular-nums;
+}
+.vol-badge {
+    font-size: 0.82em;
+    min-width: 54px;
+    padding: 2px 6px;
+    border-radius: 6px;
+}
+
+scale trough {
+    border-radius: 999px;
+    min-height: 4px;
+    background: alpha(currentColor, 0.14);
+    border: none;
+}
+scale highlight {
+    border-radius: 999px;
+    min-height: 4px;
+    background: @accent;
+}
+scale slider {
+    min-width: 11px;
+    min-height: 11px;
+    margin: -4px;
+    border-radius: 999px;
+    background: @accent;
+    border: none;
+    box-shadow: 0 0 0 1px alpha(#000000, 0.16);
+}
+scale:hover slider {
+    min-width: 13px;
+    min-height: 13px;
+    margin: -5px;
+}
+
+notebook {
+    border: none;
+    background: transparent;
+}
+notebook > stack {
+    border: none;
+    background: transparent;
+}
+notebook > header {
+    border: none;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+    background: transparent;
+    padding: 0 2px;
+}
+notebook > header tab {
+    border: none;
+    border-image: none;
+    background-image: none;
+    outline: none;
+    box-shadow: none;
+    border-radius: 8px 8px 0 0;
+    padding: 5px 10px;
+    margin: 2px 2px 0 2px;
+    background: transparent;
+}
+notebook > header tab:hover {
+    background: alpha(currentColor, 0.05);
+}
+notebook > header tab:checked {
+    border: none;
+    border-image: none;
+    background-image: none;
+    background: alpha(currentColor, 0.08);
+    box-shadow: inset 0 -2px 0 @accent;
+    font-weight: 600;
+}
 /* Tab close buttons: flat ghosts instead of boxed mini-buttons. */
-notebook > header tab button { background: transparent; border: none; box-shadow: none; padding: 1px 5px; min-width: 10px; min-height: 10px; border-radius: 6px; }
-notebook > header tab button:hover { background: alpha(currentColor, 0.14); }
-/* Playlist rows: accent-tinted selection, subtle hover. */
-columnview row:hover { background: alpha(currentColor, 0.05); }
-columnview row:selected { background: alpha(@accent, 0.16); }
-columnview row:selected:focus { background: alpha(@accent, 0.22); }
-/* Column headers: quieter, semibold. */
-columnview > headerbar button { font-weight: 600; opacity: 0.8; }
+notebook > header tab button {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0 4px;
+    min-width: 16px;
+    min-height: 16px;
+    border-radius: 999px;
+    opacity: 0.65;
+}
+notebook > header tab button:hover {
+    background: alpha(currentColor, 0.14);
+    opacity: 1.0;
+}
+
+columnview {
+    background: transparent;
+}
+columnview > header {
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid alpha(currentColor, 0.08);
+    box-shadow: none;
+}
+columnview > header > button {
+    font-weight: 600;
+    font-size: 0.86em;
+    opacity: 0.72;
+    background: transparent;
+    background-image: none;
+    border: none;
+    border-image: none;
+    box-shadow: none;
+    border-radius: 0;
+    padding: 6px 8px;
+}
+columnview > header > button:hover {
+    background: alpha(currentColor, 0.05);
+    opacity: 0.95;
+}
+columnview > listview > row {
+    border-radius: 6px;
+    margin: 1px 2px;
+}
+columnview row:hover {
+    background: alpha(currentColor, 0.05);
+}
+columnview row:selected {
+    background: alpha(@accent, 0.16);
+}
+columnview row:selected:focus {
+    background: alpha(@accent, 0.22);
+}
+.playing-icon {
+    color: @accent;
+}
+.playing-title {
+    color: @accent;
+    font-weight: 700;
+}
+
+.empty-state-title {
+    font-weight: 700;
+    font-size: 1.08em;
+}
+.empty-state-sub {
+    opacity: 0.68;
+    font-size: 0.9em;
+}
+
+.statusbar {
+    border-top: 1px solid alpha(currentColor, 0.08);
+    padding-top: 6px;
+    font-size: 0.85em;
+}
+.status-pill {
+    font-size: 0.82em;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    border-radius: 999px;
+    padding: 2px 8px;
+}
+.badge-bitperfect {
+    background: alpha(@accent, 0.16);
+    color: @accent;
+}
+.badge-dsp {
+    background: alpha(currentColor, 0.10);
+    color: currentColor;
+}
+.badge-warn {
+    background: alpha(#f59e0b, 0.18);
+    color: #f59e0b;
+}
+.badge-err {
+    background: alpha(#ef4444, 0.18);
+    color: #ef4444;
+}
+.badge-idle {
+    background: alpha(currentColor, 0.08);
+    opacity: 0.78;
+}
+
+.section-title {
+    font-weight: 700;
+    font-size: 0.92em;
+    opacity: 0.78;
+}
+.settings-card {
+    border-radius: 12px;
+    background: alpha(currentColor, 0.035);
+    border: 1px solid alpha(currentColor, 0.08);
+    padding: 12px;
+}
+
 /* Slim pill scrollbars. */
-scrollbar slider { border-radius: 999px; min-width: 8px; min-height: 8px; }
+scrollbar slider {
+    border-radius: 999px;
+    min-width: 8px;
+    min-height: 8px;
+}
 "#;
 
 fn make_player(config: &Config) -> ArcPlayer {
@@ -106,8 +373,33 @@ struct Playlist {
     sort_model: SortListModel,
     filter_model: FilterListModel,
     selection: SingleSelection,
+    #[cfg_attr(not(feature = "gtk4-modern"), allow(dead_code))]
     view: ColumnView,
+    tab_label: Label,
+    close_btn: Button,
+    row_popover: PopoverMenu,
     generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusBadgeKind {
+    BitPerfect,
+    DspActive,
+    Warning,
+    Error,
+    Idle,
+}
+
+impl StatusBadgeKind {
+    fn css_class(self) -> &'static str {
+        match self {
+            Self::BitPerfect => "badge-bitperfect",
+            Self::DspActive => "badge-dsp",
+            Self::Warning => "badge-warn",
+            Self::Error => "badge-err",
+            Self::Idle => "badge-idle",
+        }
+    }
 }
 
 struct App {
@@ -123,8 +415,14 @@ struct App {
     play_btn: Button,
     seek_adj: Adjustment,
     volume_adj: Adjustment,
-    status_label: Label,
-    time_label: Label,
+    vol_btn: Button,
+    vol_db_btn: Button,
+    pre_mute_volume_db: Option<f64>,
+    status_badge: Label,
+    status_state_label: Label,
+    status_format_label: Label,
+    elapsed_label: Label,
+    duration_label: Label,
     np_title_label: Label,
     np_artist_label: Label,
     search_query: Rc<RefCell<String>>,
@@ -299,11 +597,14 @@ fn expand_cue_file(
     let to_samples = |cd_frames: u64| -> u64 { (cd_frames * rate as u64) / 75 };
     for (i, track) in cue_file.tracks.iter().enumerate() {
         let start = to_samples(track.start_cd_frames);
-        let mut end = cue_file
-            .tracks
-            .get(i + 1)
-            .map(|n| to_samples(n.start_cd_frames))
-            .unwrap_or(file_duration);
+        let mut end = if let Some(next) = cue_file.tracks.get(i + 1) {
+            to_samples(next.pregap_cd_frames.unwrap_or(next.start_cd_frames))
+        } else {
+            cue_file
+                .trailing_pregap_cd_frames
+                .map(&to_samples)
+                .unwrap_or(file_duration)
+        };
         if end <= start {
             end = file_duration;
         }
@@ -381,29 +682,200 @@ fn column_sorter(property: &'static str) -> CustomSorter {
     })
 }
 
-fn label_factory(property: &'static str) -> SignalListItemFactory {
+fn bind_row_right_click(
+    widget: &impl IsA<gtk4::Widget>,
+    item: &gtk4::ListItem,
+    selection: &SingleSelection,
+    cell_hit: &Rc<Cell<bool>>,
+) {
+    let click = GestureClick::builder().button(3).build();
+    let item_c = item.clone();
+    let sel_c = selection.clone();
+    let hit_c = cell_hit.clone();
+    click.connect_pressed(move |_, _, _, _| {
+        let pos = item_c.position();
+        if pos != gtk4::INVALID_LIST_POSITION {
+            sel_c.select_item(pos, true);
+            hit_c.set(true);
+        }
+    });
+    widget.add_controller(click);
+}
+
+fn index_factory(selection: SingleSelection, cell_hit: Rc<Cell<bool>>) -> SignalListItemFactory {
     let factory = SignalListItemFactory::new();
+    let active_sigs: Rc<RefCell<HashMap<gtk4::ListItem, (TrackObject, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+
+    factory.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let bx = GtkBox::new(Orientation::Horizontal, 0);
+        bx.set_hexpand(true);
+        bx.set_vexpand(true);
+        bx.set_margin_top(3);
+        bx.set_margin_bottom(3);
+        bx.set_margin_start(4);
+        bx.set_margin_end(4);
+
+        let num = Label::new(None);
+        num.set_hexpand(true);
+        num.set_xalign(0.0);
+        num.add_css_class("dim-label");
+        num.add_css_class("time-label");
+
+        let icon = Image::from_icon_name("media-playback-start-symbolic");
+        icon.set_hexpand(true);
+        icon.set_halign(gtk4::Align::Start);
+        icon.set_pixel_size(14);
+        icon.add_css_class("playing-icon");
+        icon.set_visible(false);
+
+        bx.append(&num);
+        bx.append(&icon);
+
+        let num_pos = num.clone();
+        item.connect_position_notify(move |li| {
+            let pos = li.position();
+            if pos != gtk4::INVALID_LIST_POSITION {
+                num_pos.set_text(&(pos + 1).to_string());
+            }
+        });
+        bind_row_right_click(&bx, item, &selection, &cell_hit);
+        item.set_child(Some(&bx));
+    });
+
+    let sigs_bind = active_sigs.clone();
+    factory.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let Some(bx) = item.child().and_downcast::<GtkBox>() else {
+            return;
+        };
+        let Some(num) = bx.first_child().and_downcast::<Label>() else {
+            return;
+        };
+        let Some(icon) = num.next_sibling().and_downcast::<Image>() else {
+            return;
+        };
+        let pos = item.position();
+        if pos != gtk4::INVALID_LIST_POSITION {
+            num.set_text(&(pos + 1).to_string());
+        }
+        if let Some((old_obj, sig)) = sigs_bind.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+        if let Some(obj) = item.item().and_downcast::<TrackObject>() {
+            let sync = {
+                let num = num.clone();
+                let icon = icon.clone();
+                move |playing: bool| {
+                    num.set_visible(!playing);
+                    icon.set_visible(playing);
+                }
+            };
+            sync(obj.playing());
+            let sig = obj.connect_playing_notify(move |o| {
+                sync(o.playing());
+            });
+            sigs_bind.borrow_mut().insert(item.clone(), (obj, sig));
+        }
+    });
+
+    factory.connect_unbind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        if let Some((old_obj, sig)) = active_sigs.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+    });
+
+    factory
+}
+
+fn label_factory(
+    property: &'static str,
+    selection: SingleSelection,
+    cell_hit: Rc<Cell<bool>>,
+    dim: bool,
+) -> SignalListItemFactory {
+    let factory = SignalListItemFactory::new();
+    let active_sigs: Rc<RefCell<HashMap<gtk4::ListItem, (TrackObject, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+    let highlight_playing = property == "title";
+
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
         let label = Label::new(None);
+        label.set_hexpand(true);
+        label.set_vexpand(true);
+        label.set_margin_top(3);
+        label.set_margin_bottom(3);
+        label.set_margin_start(4);
+        label.set_margin_end(4);
         if property == "duration-text" {
             label.set_xalign(1.0);
             label.add_css_class("time-label");
         } else {
             label.set_xalign(0.0);
         }
+        if dim {
+            label.add_css_class("dim-label");
+        }
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        bind_row_right_click(&label, item, &selection, &cell_hit);
         item.set_child(Some(&label));
     });
+
+    let sigs_bind = active_sigs.clone();
     factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
-        if let Some(label) = item.child().and_downcast::<Label>() {
-            if let Some(obj) = item.item().and_downcast::<TrackObject>() {
-                label.set_text(&obj.property::<String>(property));
+        let Some(label) = item.child().and_downcast::<Label>() else {
+            return;
+        };
+        if let Some((old_obj, sig)) = sigs_bind.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+        if let Some(obj) = item.item().and_downcast::<TrackObject>() {
+            label.set_text(&obj.property::<String>(property));
+            if highlight_playing {
+                let apply_cls = {
+                    let lbl = label.clone();
+                    move |playing: bool| {
+                        if playing {
+                            lbl.add_css_class("playing-title");
+                        } else {
+                            lbl.remove_css_class("playing-title");
+                        }
+                    }
+                };
+                apply_cls(obj.playing());
+                let sig = obj.connect_playing_notify(move |o| {
+                    apply_cls(o.playing());
+                });
+                sigs_bind.borrow_mut().insert(item.clone(), (obj, sig));
             }
         }
     });
+
+    factory.connect_unbind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        if let Some((old_obj, sig)) = active_sigs.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+    });
+
     factory
+}
+
+fn build_row_context_menu() -> gtk4::gio::Menu {
+    let menu = gtk4::gio::Menu::new();
+    let sec1 = gtk4::gio::Menu::new();
+    sec1.append(Some("Play"), Some("win.play-selected"));
+    sec1.append(Some("Edit Track Tags…"), Some("win.edit-tags"));
+    sec1.append(Some("Remove from Playlist"), Some("win.remove-selected"));
+    menu.append_section(None, &sec1);
+    let sec2 = gtk4::gio::Menu::new();
+    sec2.append(Some("Export Playlist (M3U8)…"), Some("win.export-playlist"));
+    menu.append_section(None, &sec2);
+    menu
 }
 
 impl App {
@@ -414,6 +886,27 @@ impl App {
 
     fn playlist_index_by_id(&self, id: u64) -> Option<usize> {
         self.playlists.iter().position(|p| p.id == id)
+    }
+
+    fn sync_tab_close_buttons(&self) {
+        let show = self.playlists.len() > 1;
+        for pl in &self.playlists {
+            pl.close_btn.set_visible(show);
+        }
+    }
+
+    fn set_playing_track(&mut self, next: Option<TrackObject>, active: bool) {
+        if self.playing_track.as_ref() != next.as_ref() {
+            if let Some(old) = self.playing_track.take() {
+                old.set_playing(false);
+            }
+            self.playing_track = next;
+        }
+        if let Some(t) = &self.playing_track {
+            if t.playing() != active {
+                t.set_playing(active);
+            }
+        }
     }
 
     fn add_playlist(&mut self, rc: &Rc<RefCell<App>>, name: String) -> usize {
@@ -439,14 +932,33 @@ impl App {
         let filter_model = FilterListModel::new(Some(sort_model.clone()), Some(filter.clone()));
         let selection = SingleSelection::new(Some(filter_model.clone()));
         let view = ColumnView::new(Some(selection.clone()));
-        for (title, prop) in [
-            ("Title", "title"),
-            ("Artist", "artist"),
-            ("Album", "album"),
-            ("Duration", "duration-text"),
+        let cell_hit = Rc::new(Cell::new(false));
+
+        let idx_col = ColumnViewColumn::new(
+            Some("#"),
+            Some(index_factory(selection.clone(), cell_hit.clone())),
+        );
+        idx_col.set_fixed_width(38);
+        idx_col.set_resizable(false);
+        view.append_column(&idx_col);
+
+        for (title, prop, dim, fixed_w) in [
+            ("Title", "title", false, None),
+            ("Artist", "artist", true, None),
+            ("Album", "album", true, None),
+            ("Duration", "duration-text", true, Some(74)),
         ] {
-            let col = ColumnViewColumn::new(Some(title), Some(label_factory(prop)));
-            col.set_resizable(true);
+            let col = ColumnViewColumn::new(
+                Some(title),
+                Some(label_factory(prop, selection.clone(), cell_hit.clone(), dim)),
+            );
+            if let Some(w) = fixed_w {
+                col.set_fixed_width(w);
+                col.set_resizable(false);
+            } else {
+                col.set_expand(true);
+                col.set_resizable(true);
+            }
             col.set_sorter(Some(&column_sorter(prop)));
             view.append_column(&col);
         }
@@ -459,11 +971,85 @@ impl App {
                 }
             });
         }
+
+        let row_popover = PopoverMenu::from_model(Some(&build_row_context_menu()));
+        row_popover.set_parent(&view);
+        row_popover.set_has_arrow(false);
+        {
+            let right_click = GestureClick::builder().button(3).build();
+            let popover_c = row_popover.clone();
+            let fm_c = filter_model.clone();
+            let hit_c = cell_hit.clone();
+            right_click.connect_pressed(move |_, _, x, y| {
+                let was_cell = hit_c.replace(false);
+                if was_cell && fm_c.n_items() > 0 {
+                    popover_c.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(
+                        x as i32, y as i32, 1, 1,
+                    )));
+                    popover_c.popup();
+                }
+            });
+            view.add_controller(right_click);
+        }
+
         let scrolled = ScrolledWindow::builder()
             .child(&view)
             .hexpand(true)
             .vexpand(true)
             .build();
+
+        let empty_box = GtkBox::new(Orientation::Vertical, 8);
+        empty_box.set_halign(gtk4::Align::Center);
+        empty_box.set_valign(gtk4::Align::Center);
+        empty_box.set_can_target(false);
+        let empty_icon = Image::from_icon_name("folder-music-symbolic");
+        empty_icon.set_pixel_size(40);
+        empty_icon.add_css_class("dim-label");
+        let empty_title = Label::new(Some("No tracks in playlist"));
+        empty_title.add_css_class("empty-state-title");
+        let empty_sub = Label::new(Some(
+            "Drop audio files, folders, or CUE / M3U8 sheets — or press Ctrl+O",
+        ));
+        empty_sub.add_css_class("empty-state-sub");
+        empty_box.append(&empty_icon);
+        empty_box.append(&empty_title);
+        empty_box.append(&empty_sub);
+
+        let sync_empty = {
+            let empty_box = empty_box.clone();
+            let empty_title = empty_title.clone();
+            let empty_sub = empty_sub.clone();
+            let store = store.clone();
+            let fm = filter_model.clone();
+            move || {
+                let show = fm.n_items() == 0;
+                empty_box.set_visible(show);
+                if show {
+                    if store.n_items() == 0 {
+                        empty_title.set_text("No tracks in playlist");
+                        empty_sub.set_text(
+                            "Drop audio files, folders, or CUE / M3U8 sheets — or press Ctrl+O",
+                        );
+                    } else {
+                        empty_title.set_text("No matching tracks");
+                        empty_sub.set_text("Clear or adjust the playlist filter");
+                    }
+                }
+            }
+        };
+        sync_empty();
+        {
+            let sync = sync_empty.clone();
+            filter_model.connect_items_changed(move |_, _, _, _| sync());
+        }
+        {
+            let sync = sync_empty.clone();
+            store.connect_items_changed(move |_, _, _, _| sync());
+        }
+
+        let page_overlay = Overlay::new();
+        page_overlay.set_child(Some(&scrolled));
+        page_overlay.add_overlay(&empty_box);
 
         // Row activation -> play from this playlist.
         {
@@ -507,7 +1093,7 @@ impl App {
         tab_box.append(&close_btn);
 
         let idx = self.playlists.len();
-        self.notebook.append_page(&scrolled, Some(&tab_box));
+        self.notebook.append_page(&page_overlay, Some(&tab_box));
         self.playlists.push(Playlist {
             id,
             store,
@@ -516,8 +1102,12 @@ impl App {
             filter_model,
             selection,
             view,
+            tab_label,
+            close_btn,
+            row_popover,
             generation: 0,
         });
+        self.sync_tab_close_buttons();
         idx
     }
 
@@ -528,19 +1118,56 @@ impl App {
         if let Some(idx) = self.playlist_index_by_id(id) {
             if self.playing_playlist_id == Some(id) {
                 self.playing_playlist_id = None;
-                self.playing_track = None;
+                self.set_playing_track(None, false);
                 self.mpris_index = None;
                 self.last_index = None;
                 if let Some(p) = &self.player {
                     p.stop();
                 }
             }
+            self.playlists[idx].row_popover.unparent();
             self.notebook.remove_page(Some(idx as u32));
             self.playlists.remove(idx);
             if idx < self.config.playlists.len() {
                 self.config.playlists.remove(idx);
             }
+            self.sync_tab_close_buttons();
             self.dirty = true;
+        }
+    }
+
+    fn clear_active_playlist(&mut self) {
+        let idx = self.active_idx();
+        let Some(pl) = self.playlists.get_mut(idx) else {
+            return;
+        };
+        let pid = pl.id;
+        pl.generation += 1;
+        pl.store.remove_all();
+        if let Some(cfg_pl) = self.config.playlists.get_mut(idx) {
+            cfg_pl.paths.clear();
+        }
+        if self.playing_playlist_id == Some(pid) {
+            self.playing_playlist_id = None;
+            self.set_playing_track(None, false);
+            self.mpris_index = None;
+            self.last_index = None;
+            if let Some(p) = &self.player {
+                p.stop();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn play_selected_in_active(&mut self) {
+        let idx = self.active_idx();
+        let Some(pl) = self.playlists.get(idx) else {
+            return;
+        };
+        let pos = pl.selection.selected();
+        if pos != gtk4::INVALID_LIST_POSITION {
+            let pid = pl.id;
+            self.play_track_at(pid, pos);
         }
     }
 
@@ -733,7 +1360,7 @@ impl App {
         let items = self.store_queue_items(idx);
         self.notebook.set_current_page(Some(idx as u32));
         self.playing_playlist_id = Some(playlist_id);
-        self.playing_track = Some(obj);
+        self.set_playing_track(Some(obj), true);
         if let Some(player) = &self.player {
             player.play_queue_items(items, full_idx);
         }
@@ -760,10 +1387,11 @@ impl App {
                             .unwrap_or(0)
                             .min(items.len() - 1);
                         self.playing_playlist_id = Some(self.playlists[idx].id);
-                        self.playing_track = self.playlists[idx]
+                        let next_obj = self.playlists[idx]
                             .sort_model
                             .item(start as u32)
                             .and_downcast::<TrackObject>();
+                        self.set_playing_track(next_obj, true);
                         self.mpris_index = None;
                         player.play_queue_items(items, start);
                     }
@@ -810,7 +1438,60 @@ impl App {
             .and_downcast::<TrackObject>()
     }
 
-    fn status_text(&self, state: PlayerState, info: Option<StreamInfo>) -> String {
+    fn active_playlist_summary(&self) -> String {
+        let idx = self.active_idx();
+        let Some(pl) = self.playlists.get(idx) else {
+            return String::new();
+        };
+        let count = pl.store.n_items();
+        if count == 0 {
+            return "Empty playlist".to_string();
+        }
+        let mut total_secs = 0u64;
+        for i in 0..count {
+            if let Some(t) = pl.store.item(i).and_downcast::<TrackObject>() {
+                let r = t.sample_rate();
+                if r > 0 {
+                    total_secs += t.duration_frames() / r as u64;
+                }
+            }
+        }
+        let dur = format_time(total_secs, 1);
+        let noun = if count == 1 { "track" } else { "tracks" };
+        format!("{count} {noun} ({dur})")
+    }
+
+    fn sync_volume_widgets(&self, db: f64) {
+        let icon = if db <= -39.9 {
+            "audio-volume-muted-symbolic"
+        } else if db <= -18.0 {
+            "audio-volume-low-symbolic"
+        } else if db <= -6.0 {
+            "audio-volume-medium-symbolic"
+        } else {
+            "audio-volume-high-symbolic"
+        };
+        if self.vol_btn.icon_name().as_deref() != Some(icon) {
+            self.vol_btn.set_icon_name(icon);
+        }
+        let badge = format_volume_badge(db);
+        if self.vol_db_btn.label().as_deref() != Some(badge.as_str()) {
+            self.vol_db_btn.set_label(&badge);
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        let cur = self.volume_adj.value();
+        if cur <= -39.9 {
+            let restore = self.pre_mute_volume_db.take().unwrap_or(0.0);
+            self.volume_adj.set_value(restore);
+        } else {
+            self.pre_mute_volume_db = Some(cur);
+            self.volume_adj.set_value(-40.0);
+        }
+    }
+
+    fn update_status_footer(&self, state: PlayerState, info: Option<StreamInfo>) {
         let state_str = match state {
             PlayerState::Stopped => "Stopped",
             PlayerState::Playing => "Playing",
@@ -818,14 +1499,89 @@ impl App {
             PlayerState::Seeking => "Seeking",
             PlayerState::Ended => "Ended",
         };
-        if state == PlayerState::Stopped {
+        let summary = self.active_playlist_summary();
+
+        let (badge_text, badge_kind, state_text, format_text) = if state == PlayerState::Stopped {
             if let Some(err) = self.player.as_ref().and_then(|p| p.last_error()) {
-                return format!("Stopped • Error: {err}");
+                (
+                    "ERROR",
+                    StatusBadgeKind::Error,
+                    format!("Stopped • {err}"),
+                    summary,
+                )
+            } else if let Some(info) = info {
+                let (badge_t, _, device) = self.signal_path_details(info);
+                (
+                    badge_t,
+                    StatusBadgeKind::Idle,
+                    format!("{state_str} • {device}"),
+                    format!(
+                        "{} / {}-bit • {} ch • {summary}",
+                        format_sample_rate_khz(info.sample_rate),
+                        info.bits_per_sample,
+                        info.channels,
+                    ),
+                )
+            } else {
+                (
+                    "IDLE",
+                    StatusBadgeKind::Idle,
+                    "Stopped • no track loaded".to_string(),
+                    summary,
+                )
+            }
+        } else if let Some(info) = info {
+            let (badge_t, badge_k, device) = self.signal_path_details(info);
+            let effective_kind = if state == PlayerState::Paused && badge_k != StatusBadgeKind::Warning {
+                StatusBadgeKind::Idle
+            } else {
+                badge_k
+            };
+            (
+                badge_t,
+                effective_kind,
+                format!("{state_str} • {device}"),
+                format!(
+                    "{} / {}-bit • {} ch • {summary}",
+                    format_sample_rate_khz(info.sample_rate),
+                    info.bits_per_sample,
+                    info.channels,
+                ),
+            )
+        } else {
+            (
+                "IDLE",
+                StatusBadgeKind::Idle,
+                format!("{state_str} • no track loaded"),
+                summary,
+            )
+        };
+
+        if self.status_badge.text() != badge_text {
+            self.status_badge.set_text(badge_text);
+        }
+        for cls in [
+            "badge-bitperfect",
+            "badge-dsp",
+            "badge-warn",
+            "badge-err",
+            "badge-idle",
+        ] {
+            if cls == badge_kind.css_class() {
+                self.status_badge.add_css_class(cls);
+            } else {
+                self.status_badge.remove_css_class(cls);
             }
         }
-        let Some(info) = info else {
-            return format!("{state_str} • no track loaded");
-        };
+        if self.status_state_label.text() != state_text.as_str() {
+            self.status_state_label.set_text(&state_text);
+        }
+        if self.status_format_label.text() != format_text.as_str() {
+            self.status_format_label.set_text(&format_text);
+        }
+    }
+
+    fn signal_path_details(&self, info: StreamInfo) -> (&'static str, StatusBadgeKind, String) {
         let out_rate = self.player.as_ref().map(|p| p.output_rate()).unwrap_or(0);
         let rg_off = self.config.rg_mode == "off";
         let dsp_off = self.config.volume_db == 0.0
@@ -837,15 +1593,8 @@ impl App {
             .as_ref()
             .map(|p| p.output_is_bit_perfect())
             .unwrap_or(false);
-        let mode = if hw_path && dsp_off && (out_rate == 0 || out_rate == info.sample_rate) {
-            "bit-perfect"
-        } else if out_rate != 0 && out_rate != info.sample_rate {
-            "resampled"
-        } else if !hw_path {
-            "shared (not bit-perfect)"
-        } else {
-            "DSP active"
-        };
+        let (badge_text, badge_kind) =
+            classify_status_badge(hw_path, dsp_off, out_rate, info.sample_rate);
         let backend = self.player.as_ref().and_then(|p| p.output_backend());
         let device = if self.config.output_device == "pipewire"
             || self.config.output_device.starts_with("pipewire:")
@@ -868,10 +1617,7 @@ impl App {
         } else {
             self.config.output_device.clone()
         };
-        format!(
-            "{state_str} • {device} • {} Hz / {}-bit • {} ch • ({mode})",
-            info.sample_rate, info.bits_per_sample, info.channels
-        )
+        (badge_text, badge_kind, device)
     }
 
     fn save_config(&mut self) {
@@ -918,10 +1664,11 @@ impl App {
                                 let items = self.store_queue_items(idx);
                                 if start_idx < items.len() {
                                     self.playing_playlist_id = Some(pid);
-                                    self.playing_track = self.playlists[idx]
+                                    let obj = self.playlists[idx]
                                         .sort_model
                                         .item(start_idx as u32)
                                         .and_downcast::<TrackObject>();
+                                    self.set_playing_track(obj, true);
                                     self.mpris_index = None;
                                     self.last_index = None;
                                     self.startup_cued = true;
@@ -937,10 +1684,11 @@ impl App {
                             let items = self.store_queue_items(active);
                             if !items.is_empty() {
                                 self.playing_playlist_id = Some(playlist_id);
-                                self.playing_track = self.playlists[active]
+                                let obj = self.playlists[active]
                                     .sort_model
                                     .item(0)
                                     .and_downcast::<TrackObject>();
+                                self.set_playing_track(obj, false);
                                 if let Some(p) = &self.player {
                                     p.load_queue_items(items, 0);
                                 }
@@ -983,6 +1731,10 @@ impl App {
             let cur_idx = player.current_index();
             let info = player.current_info();
 
+            let is_active_state = matches!(
+                state,
+                PlayerState::Playing | PlayerState::Seeking | PlayerState::Paused
+            );
             let want_icon = if matches!(state, PlayerState::Playing | PlayerState::Seeking) {
                 "media-playback-pause-symbolic"
             } else {
@@ -1003,11 +1755,14 @@ impl App {
                 self.seek_adj.set_upper(dur_frames as f64);
                 self.seek_adj.set_value(pos_rel as f64);
             }
-            self.time_label.set_text(&format!(
-                "{} / {}",
-                format_time(pos_rel, rate),
-                format_time(dur_frames, rate)
-            ));
+            let elapsed_str = format_time(pos_rel, rate);
+            if self.elapsed_label.text() != elapsed_str.as_str() {
+                self.elapsed_label.set_text(&elapsed_str);
+            }
+            let dur_str = format_time(dur_frames, rate);
+            if self.duration_label.text() != dur_str.as_str() {
+                self.duration_label.set_text(&dur_str);
+            }
             let np_title = track_obj
                 .as_ref()
                 .map(|t| t.title())
@@ -1026,14 +1781,17 @@ impl App {
             if self.np_artist_label.text() != np_artist.as_str() {
                 self.np_artist_label.set_text(&np_artist);
             }
-            let status = self.status_text(state, info);
-            if self.status_label.text() != status.as_str() {
-                self.status_label.set_text(&status);
-            }
+            self.update_status_footer(state, info);
             if let Some(m) = &self.mpris {
                 if matches!(state, PlayerState::Playing | PlayerState::Seeking) {
                     m.set_position(pos_rel, rate);
                 }
+            }
+
+            if track_obj.is_some() {
+                self.set_playing_track(track_obj.clone(), is_active_state);
+            } else {
+                self.set_playing_track(None, false);
             }
 
             // Selection + MPRIS metadata follow the audible track on
@@ -1047,7 +1805,6 @@ impl App {
                 if !meta_sent {
                     self.select_current_row(i);
                     if let Some(t) = &track_obj {
-                        self.playing_track = Some(t.clone());
                         self.cover_gen += 1;
                         let gen = self.cover_gen;
                         let tx = self.load_tx.clone();
@@ -1109,7 +1866,10 @@ impl App {
                 // position untouched — never yank the view.
                 if pl.selection.selected() != i {
                     pl.selection.select_item(i, true);
+                    #[cfg(feature = "gtk4-modern")]
                     pl.view.scroll_to(i, None, ListScrollFlags::SELECT, None);
+                    #[cfg(not(feature = "gtk4-modern"))]
+                    pl.selection.set_selected(i);
                 }
                 return;
             }
@@ -1206,16 +1966,17 @@ impl App {
                 if items.is_empty() {
                     player.stop();
                     self.playing_playlist_id = None;
-                    self.playing_track = None;
+                    self.set_playing_track(None, false);
                     self.mpris_index = None;
                     self.last_index = None;
                 } else if cur_idx == Some(full) {
                     player.stop();
                     let next_idx = full.min(items.len() - 1);
-                    self.playing_track = self.playlists[idx]
+                    let next_obj = self.playlists[idx]
                         .sort_model
                         .item(next_idx as u32)
                         .and_downcast::<TrackObject>();
+                    self.set_playing_track(next_obj, false);
                     player.load_queue_items(items, next_idx);
                     self.mpris_index = None;
                     self.last_index = None;
@@ -1235,36 +1996,99 @@ impl App {
     }
 }
 
-fn export_playlist_dialog(rc: Rc<RefCell<App>>) {
-    let window = rc.borrow().window.clone();
-    let dialog = FileDialog::new();
-    dialog.set_title("Export Playlist (m3u8)");
-    dialog.set_initial_name(Some("playlist.m3u8"));
-    dialog.save(Some(&window), gtk4::gio::Cancellable::NONE, move |result| {
-        if let Ok(file) = result {
-            if let Some(path) = file.path() {
-                let app = rc.borrow();
-                let idx = app.active_idx();
-                let model = &app.playlists[idx].sort_model;
-                let mut entries = Vec::new();
-                for i in 0..model.n_items() {
-                    if let Some(o) = model.item(i).and_downcast::<TrackObject>() {
-                        entries.push((PathBuf::from(o.path()), o.artist(), o.title()));
+#[cfg(not(feature = "gtk4-modern"))]
+#[allow(deprecated)]
+fn show_file_chooser_native<F>(
+    title: &str,
+    window: &impl IsA<Window>,
+    action: gtk4::FileChooserAction,
+    select_multiple: bool,
+    suggested_name: Option<&str>,
+    filter: Option<&FileFilter>,
+    on_accept: F,
+) where
+    F: Fn(Vec<PathBuf>) + 'static,
+{
+    let dialog = gtk4::FileChooserNative::new(Some(title), Some(window), action, None, None);
+    dialog.set_select_multiple(select_multiple);
+    if let Some(name) = suggested_name {
+        dialog.set_current_name(name);
+    }
+    if let Some(f) = filter {
+        dialog.set_filter(f);
+    }
+    let hold: Rc<RefCell<Option<gtk4::FileChooserNative>>> =
+        Rc::new(RefCell::new(Some(dialog.clone())));
+    dialog.connect_response(move |dlg, resp| {
+        if resp == gtk4::ResponseType::Accept {
+            let mut paths = Vec::new();
+            if select_multiple {
+                let files = dlg.files();
+                for i in 0..files.n_items() {
+                    if let Some(f) = files.item(i).and_downcast::<gtk4::gio::File>() {
+                        if let Some(p) = f.path() {
+                            paths.push(p);
+                        }
                     }
                 }
-                let text = muktosur_audio::library::write_m3u8(&entries);
-                if let Err(e) = std::fs::write(&path, text) {
-                    eprintln!("muktosur: export m3u8: {e}");
-                }
+            } else if let Some(p) = dlg.file().and_then(|f| f.path()) {
+                paths.push(p);
+            }
+            on_accept(paths);
+        }
+        *hold.borrow_mut() = None;
+    });
+    dialog.show();
+}
+
+fn export_playlist_dialog(rc: Rc<RefCell<App>>) {
+    let window = rc.borrow().window.clone();
+    let save_path = move |path: PathBuf| {
+        let app = rc.borrow();
+        let idx = app.active_idx();
+        let model = &app.playlists[idx].sort_model;
+        let mut entries = Vec::new();
+        for i in 0..model.n_items() {
+            if let Some(o) = model.item(i).and_downcast::<TrackObject>() {
+                entries.push((PathBuf::from(o.path()), o.artist(), o.title()));
             }
         }
-    });
+        let text = muktosur_audio::library::write_m3u8(&entries);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("muktosur: export m3u8: {e}");
+        }
+    };
+    #[cfg(feature = "gtk4-modern")]
+    {
+        let dialog = FileDialog::new();
+        dialog.set_title("Export Playlist (m3u8)");
+        dialog.set_initial_name(Some("playlist.m3u8"));
+        dialog.save(Some(&window), gtk4::gio::Cancellable::NONE, move |result| {
+            if let Ok(file) = result {
+                if let Some(path) = file.path() {
+                    save_path(path);
+                }
+            }
+        });
+    }
+    #[cfg(not(feature = "gtk4-modern"))]
+    show_file_chooser_native(
+        "Export Playlist (m3u8)",
+        &window,
+        gtk4::FileChooserAction::Save,
+        false,
+        Some("playlist.m3u8"),
+        None,
+        move |mut paths| {
+            if let Some(path) = paths.pop() {
+                save_path(path);
+            }
+        },
+    );
 }
 
 fn open_files_dialog(rc: Rc<RefCell<App>>) {
     let window = rc.borrow().window.clone();
-    let dialog = FileDialog::new();
-    dialog.set_title("Open Audio Files");
     let filter = FileFilter::new();
     filter.set_name(Some("Audio"));
     filter.add_mime_type("audio/*");
@@ -1274,30 +2098,62 @@ fn open_files_dialog(rc: Rc<RefCell<App>>) {
     ] {
         filter.add_pattern(pat);
     }
-    dialog.set_default_filter(Some(&filter));
-    dialog.open_multiple(Some(&window), gtk4::gio::Cancellable::NONE, move |result| {
-        if let Ok(files) = result {
-            let paths: Vec<PathBuf> = files
-                .iter()
-                .filter_map(|f| f.ok())
-                .filter_map(|f: gtk4::gio::File| f.path())
-                .collect();
-            rc.borrow_mut().add_paths_to_active(paths);
-        }
-    });
+    #[cfg(feature = "gtk4-modern")]
+    {
+        let dialog = FileDialog::new();
+        dialog.set_title("Open Audio Files");
+        dialog.set_default_filter(Some(&filter));
+        dialog.open_multiple(Some(&window), gtk4::gio::Cancellable::NONE, move |result| {
+            if let Ok(files) = result {
+                let paths: Vec<PathBuf> = files
+                    .iter()
+                    .filter_map(|f| f.ok())
+                    .filter_map(|f: gtk4::gio::File| f.path())
+                    .collect();
+                rc.borrow_mut().add_paths_to_active(paths);
+            }
+        });
+    }
+    #[cfg(not(feature = "gtk4-modern"))]
+    show_file_chooser_native(
+        "Open Audio Files",
+        &window,
+        gtk4::FileChooserAction::Open,
+        true,
+        None,
+        Some(&filter),
+        move |paths| rc.borrow_mut().add_paths_to_active(paths),
+    );
 }
 
 fn open_folder_dialog(rc: Rc<RefCell<App>>) {
     let window = rc.borrow().window.clone();
-    let dialog = FileDialog::new();
-    dialog.set_title("Open Folder");
-    dialog.select_folder(Some(&window), gtk4::gio::Cancellable::NONE, move |result| {
-        if let Ok(file) = result {
-            if let Some(path) = file.path() {
-                rc.borrow_mut().add_paths_to_active(vec![path]);
+    #[cfg(feature = "gtk4-modern")]
+    {
+        let dialog = FileDialog::new();
+        dialog.set_title("Open Folder");
+        dialog.select_folder(Some(&window), gtk4::gio::Cancellable::NONE, move |result| {
+            if let Ok(file) = result {
+                if let Some(path) = file.path() {
+                    rc.borrow_mut().add_paths_to_active(vec![path]);
+                }
             }
-        }
-    });
+        });
+    }
+    #[cfg(not(feature = "gtk4-modern"))]
+    show_file_chooser_native(
+        "Open Folder",
+        &window,
+        gtk4::FileChooserAction::SelectFolder,
+        false,
+        None,
+        None,
+        move |paths| {
+            if !paths.is_empty() {
+                rc.borrow_mut().add_paths_to_active(paths);
+            }
+        },
+    );
 }
 
 fn eq_preset(index: u32) -> Vec<EqBand> {
@@ -1663,36 +2519,56 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         let ed = eq_editor.clone();
         let win = window.clone();
         import_btn.connect_clicked(move |_| {
-            let dialog = FileDialog::new();
-            dialog.set_title("Import AutoEq Profile");
             let filter = FileFilter::new();
-            filter.set_name(Some("Text profiles"));
+            filter.set_name(Some("AutoEq / EQ profiles (*.txt, *.csv, *.tsv)"));
             filter.add_pattern("*.txt");
-            dialog.set_default_filter(Some(&filter));
+            filter.add_pattern("*.csv");
+            filter.add_pattern("*.tsv");
             let ed2 = ed.clone();
-            dialog.open(Some(&win), gtk4::gio::Cancellable::NONE, move |result| {
-                if let Ok(file) = result {
-                    if let Some(path) = file.path() {
-                        match std::fs::read_to_string(&path) {
-                            Ok(text) => match muktosur_core::dsp::parse_autoeq(&text) {
-                                Ok(bands) => {
-                                    *ed2.bands.borrow_mut() = bands;
-                                    ed2.sync_preset_dropdown();
-                                    ed2.rebuild();
-                                }
-                                Err(e) => {
-                                    eprintln!("muktosur: AutoEq import: {e}");
-                                    ed2.status_label.set_text(&format!("Import error: {e}"));
-                                }
-                            },
-                            Err(e) => {
-                                eprintln!("muktosur: AutoEq read error: {e}");
-                                ed2.status_label.set_text(&format!("Read error: {e}"));
-                            }
+            let load_path = move |path: PathBuf| match std::fs::read_to_string(&path) {
+                Ok(text) => match muktosur_core::dsp::parse_autoeq(&text) {
+                    Ok(bands) => {
+                        *ed2.bands.borrow_mut() = bands;
+                        ed2.sync_preset_dropdown();
+                        ed2.rebuild();
+                    }
+                    Err(e) => {
+                        eprintln!("muktosur: AutoEq import: {e}");
+                        ed2.status_label.set_text(&format!("Import error: {e}"));
+                    }
+                },
+                Err(e) => {
+                    eprintln!("muktosur: AutoEq read error: {e}");
+                    ed2.status_label.set_text(&format!("Read error: {e}"));
+                }
+            };
+            #[cfg(feature = "gtk4-modern")]
+            {
+                let dialog = FileDialog::new();
+                dialog.set_title("Import AutoEq Profile");
+                dialog.set_default_filter(Some(&filter));
+                dialog.open(Some(&win), gtk4::gio::Cancellable::NONE, move |result| {
+                    if let Ok(file) = result {
+                        if let Some(path) = file.path() {
+                            load_path(path);
                         }
                     }
-                }
-            });
+                });
+            }
+            #[cfg(not(feature = "gtk4-modern"))]
+            show_file_chooser_native(
+                "Import AutoEq Profile",
+                &win,
+                gtk4::FileChooserAction::Open,
+                false,
+                None,
+                Some(&filter),
+                move |mut paths| {
+                    if let Some(path) = paths.pop() {
+                        load_path(path);
+                    }
+                },
+            );
         });
     }
     let add_band_btn = Button::with_label("+ Add band");
@@ -1716,35 +2592,65 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         });
     }
 
-    fn row(label: &str, widget: &impl IsA<gtk4::Widget>) -> GtkBox {
+    fn settings_row(label: &str, widget: &impl IsA<gtk4::Widget>, label_sg: &SizeGroup) -> GtkBox {
         let b = GtkBox::new(Orientation::Horizontal, 12);
         let l = Label::new(Some(label));
         l.set_xalign(0.0);
+        l.set_hexpand(true);
+        label_sg.add_widget(&l);
         b.append(&l);
         b.append(widget);
         b
     }
 
-    let vbox = GtkBox::new(Orientation::Vertical, 12);
-    vbox.set_margin_top(12);
-    vbox.set_margin_bottom(12);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
-    vbox.append(&row("Output device", &dev_entry));
-    vbox.append(&exclusive_btn);
-    vbox.append(&fades_btn);
-    vbox.append(&row("ReplayGain", &rg_dropdown));
-    vbox.append(&row("RG preamp (dB)", &preamp_spin));
-    vbox.append(&row("Volume (dB)", &vol_spin));
-    vbox.append(&row("Crossfeed", &cf_dropdown));
+    fn settings_section(title: &str) -> (GtkBox, GtkBox) {
+        let outer = GtkBox::new(Orientation::Vertical, 6);
+        let hdr = Label::new(Some(title));
+        hdr.set_xalign(0.0);
+        hdr.add_css_class("section-title");
+        let card = GtkBox::new(Orientation::Vertical, 10);
+        card.add_css_class("settings-card");
+        outer.append(&hdr);
+        outer.append(&card);
+        (outer, card)
+    }
+
+    let label_sg = SizeGroup::new(SizeGroupMode::Horizontal);
+    dev_entry.set_hexpand(true);
+    rg_dropdown.set_halign(gtk4::Align::End);
+    preamp_spin.set_halign(gtk4::Align::End);
+    vol_spin.set_halign(gtk4::Align::End);
+    cf_dropdown.set_halign(gtk4::Align::End);
+
+    let (out_sec, out_card) = settings_section("Audio Output");
     {
-        let eq_row = GtkBox::new(Orientation::Horizontal, 12);
+        let b = GtkBox::new(Orientation::Horizontal, 12);
+        let l = Label::new(Some("Output device"));
+        l.set_xalign(0.0);
+        label_sg.add_widget(&l);
+        b.append(&l);
+        b.append(&dev_entry);
+        out_card.append(&b);
+    }
+    out_card.append(&exclusive_btn);
+    out_card.append(&fades_btn);
+
+    let (gain_sec, gain_card) = settings_section("Gain & Crossfeed");
+    gain_card.append(&settings_row("ReplayGain", &rg_dropdown, &label_sg));
+    gain_card.append(&settings_row("RG preamp (dB)", &preamp_spin, &label_sg));
+    gain_card.append(&settings_row("Volume (dB)", &vol_spin, &label_sg));
+    gain_card.append(&settings_row("Crossfeed", &cf_dropdown, &label_sg));
+
+    let (eq_sec, eq_card) = settings_section("Parametric EQ");
+    {
+        let eq_row = GtkBox::new(Orientation::Horizontal, 8);
         let l = Label::new(Some("EQ preset"));
         l.set_xalign(0.0);
+        l.set_hexpand(true);
         eq_row.append(&l);
         eq_row.append(&eq_dropdown);
         eq_row.append(&import_btn);
-        vbox.append(&eq_row);
+        eq_card.append(&eq_row);
     }
     {
         let header = GtkBox::new(Orientation::Horizontal, 8);
@@ -1768,29 +2674,39 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         header.append(&hq);
         header.append(&hg);
         header.append(&hr);
-        vbox.append(&header);
+        eq_card.append(&header);
 
         let eq_scroll = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
-            .min_content_height(140)
-            .max_content_height(240)
+            .min_content_height(130)
+            .max_content_height(220)
             .vexpand(true)
             .child(&eq_rows_box)
             .build();
-        vbox.append(&eq_scroll);
+        eq_card.append(&eq_scroll);
 
         let eq_actions = GtkBox::new(Orientation::Horizontal, 8);
         eq_actions.append(&add_band_btn);
         eq_actions.append(&clear_eq_btn);
         eq_actions.append(&eq_status);
-        vbox.append(&eq_actions);
+        eq_card.append(&eq_actions);
     }
 
-    let buttons = GtkBox::new(Orientation::Horizontal, 6);
+    let vbox = GtkBox::new(Orientation::Vertical, 14);
+    vbox.set_margin_top(16);
+    vbox.set_margin_bottom(16);
+    vbox.set_margin_start(16);
+    vbox.set_margin_end(16);
+    vbox.append(&out_sec);
+    vbox.append(&gain_sec);
+    vbox.append(&eq_sec);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
     let cancel_btn = Button::with_label("Cancel");
     let apply_btn = Button::with_label("Apply");
+    apply_btn.add_css_class("suggested-action");
     buttons.append(&cancel_btn);
     buttons.append(&apply_btn);
     vbox.append(&buttons);
@@ -1863,11 +2779,268 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             }
             app.applying_volume = true;
             app.volume_adj.set_value(vol);
+            app.sync_volume_widgets(vol);
             app.applying_volume = false;
             app.dirty = true;
             app.save_config();
             drop(app);
             window2.close();
+        });
+    }
+
+    let settings_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .propagate_natural_height(true)
+        .child(&vbox)
+        .build();
+    window.set_child(Some(&settings_scroll));
+    window.present();
+}
+
+fn open_rename_playlist_dialog(rc: Rc<RefCell<App>>) {
+    let (main_window, idx, current_name) = {
+        let app = rc.borrow();
+        let idx = app.active_idx();
+        let name = app
+            .playlists
+            .get(idx)
+            .map(|pl| pl.tab_label.text().to_string())
+            .unwrap_or_default();
+        (app.window.clone(), idx, name)
+    };
+    if current_name.is_empty() {
+        return;
+    }
+    let window = Window::builder()
+        .title("Rename Playlist")
+        .transient_for(&main_window)
+        .modal(true)
+        .default_width(360)
+        .build();
+    let entry = Entry::builder().text(&current_name).hexpand(true).build();
+    let card = GtkBox::new(Orientation::Vertical, 8);
+    card.add_css_class("settings-card");
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    let lbl = Label::new(Some("Name"));
+    lbl.set_xalign(0.0);
+    row.append(&lbl);
+    row.append(&entry);
+    card.append(&row);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let save_btn = Button::with_label("Rename");
+    save_btn.add_css_class("suggested-action");
+    buttons.append(&cancel_btn);
+    buttons.append(&save_btn);
+
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(14);
+    vbox.set_margin_bottom(14);
+    vbox.set_margin_start(14);
+    vbox.set_margin_end(14);
+    vbox.append(&card);
+    vbox.append(&buttons);
+
+    {
+        let w = window.clone();
+        cancel_btn.connect_clicked(move |_| w.close());
+    }
+    {
+        let w = window.clone();
+        let key_ctl = EventControllerKey::new();
+        key_ctl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk4::gdk::Key::Escape {
+                w.close();
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+        window.add_controller(key_ctl);
+    }
+    {
+        let sb = save_btn.clone();
+        entry.connect_activate(move |_| sb.emit_clicked());
+    }
+    {
+        let rc2 = rc.clone();
+        let w = window.clone();
+        save_btn.connect_clicked(move |_| {
+            let name = entry.text().trim().to_string();
+            if !name.is_empty() {
+                let mut app = rc2.borrow_mut();
+                if let Some(pl) = app.playlists.get(idx) {
+                    pl.tab_label.set_text(&name);
+                }
+                if let Some(cfg_pl) = app.config.playlists.get_mut(idx) {
+                    cfg_pl.name = name;
+                }
+                app.dirty = true;
+            }
+            w.close();
+        });
+    }
+    window.set_child(Some(&vbox));
+    window.present();
+}
+
+fn open_tag_editor(rc: Rc<RefCell<App>>) {
+    let selected = {
+        let app = rc.borrow();
+        let idx = app.active_idx();
+        app.playlists
+            .get(idx)
+            .and_then(|pl| pl.selection.selected_item().and_downcast::<TrackObject>())
+    };
+    let Some(track) = selected else {
+        return;
+    };
+    let main_window = rc.borrow().window.clone();
+    let path = PathBuf::from(track.path());
+    let is_cue = track.cue_start() > 0 || track.cue_end() > 0;
+
+    let window = Window::builder()
+        .title("Edit Track Tags")
+        .transient_for(&main_window)
+        .modal(true)
+        .default_width(440)
+        .build();
+
+    let file_label = Label::new(Some(&path.display().to_string()));
+    file_label.set_xalign(0.0);
+    file_label.add_css_class("dim-label");
+    file_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+
+    let title_entry = Entry::builder().text(track.title()).hexpand(true).build();
+    let artist_entry = Entry::builder().text(track.artist()).hexpand(true).build();
+    let album_entry = Entry::builder().text(track.album()).hexpand(true).build();
+
+    let status_label = Label::new(None);
+    status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.add_css_class("dim-label");
+    if is_cue {
+        status_label.set_text("CUE virtual track: saving updates the underlying audio file tags.");
+    }
+
+    let tag_sg = SizeGroup::new(SizeGroupMode::Horizontal);
+    let tag_row = |label: &str, entry: &Entry| -> GtkBox {
+        let b = GtkBox::new(Orientation::Horizontal, 12);
+        let l = Label::new(Some(label));
+        l.set_xalign(0.0);
+        tag_sg.add_widget(&l);
+        b.append(&l);
+        b.append(entry);
+        b
+    };
+
+    let card = GtkBox::new(Orientation::Vertical, 10);
+    card.add_css_class("settings-card");
+    card.append(&file_label);
+    card.append(&tag_row("Title", &title_entry));
+    card.append(&tag_row("Artist", &artist_entry));
+    card.append(&tag_row("Album", &album_entry));
+
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(14);
+    vbox.set_margin_bottom(14);
+    vbox.set_margin_start(14);
+    vbox.set_margin_end(14);
+    vbox.append(&card);
+    vbox.append(&status_label);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let save_btn = Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+    buttons.append(&cancel_btn);
+    buttons.append(&save_btn);
+    vbox.append(&buttons);
+
+    for e in [&title_entry, &artist_entry, &album_entry] {
+        let sb = save_btn.clone();
+        e.connect_activate(move |_| sb.emit_clicked());
+    }
+
+    {
+        let w = window.clone();
+        cancel_btn.connect_clicked(move |_| w.close());
+    }
+    {
+        let w = window.clone();
+        let key_ctl = EventControllerKey::new();
+        key_ctl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk4::gdk::Key::Escape {
+                w.close();
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+        window.add_controller(key_ctl);
+    }
+    {
+        let rc2 = rc.clone();
+        let w = window.clone();
+        let te = title_entry.clone();
+        let ae = artist_entry.clone();
+        let ale = album_entry.clone();
+        let sl = status_label.clone();
+        let path_str = track.path();
+        save_btn.connect_clicked(move |_| {
+            let opt = |s: gtk4::glib::GString| -> Option<String> {
+                let t = s.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            };
+            let update = TagUpdate {
+                title: opt(te.text()),
+                artist: opt(ae.text()),
+                album: opt(ale.text()),
+            };
+            if let Err(e) = write_metadata(&path, &update) {
+                sl.set_text(&format!("Failed to write tags: {e}"));
+                return;
+            }
+            let new_title = update.title.unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let new_artist = update.artist.unwrap_or_default();
+            let new_album = update.album.unwrap_or_default();
+            let app = rc2.borrow();
+            let playing_ref = app.playing_track.clone();
+            for pl in &app.playlists {
+                let n = pl.store.n_items();
+                for i in 0..n {
+                    if let Some(obj) = pl.store.item(i).and_downcast::<TrackObject>() {
+                        if obj.path() == path_str && obj.cue_start() == 0 && obj.cue_end() == 0 {
+                            obj.set_title(new_title.clone());
+                            obj.set_artist(new_artist.clone());
+                            obj.set_album(new_album.clone());
+                            pl.store.items_changed(i, 1, 1);
+                            if playing_ref.as_ref().is_some_and(|p| p == &obj) {
+                                app.np_title_label.set_text(&new_title);
+                                let np_artist = [new_artist.as_str(), new_album.as_str()]
+                                    .into_iter()
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" • ");
+                                app.np_artist_label.set_text(&np_artist);
+                            }
+                        }
+                    }
+                }
+                pl.filter.changed(FilterChange::Different);
+            }
+            drop(app);
+            w.close();
         });
     }
 
@@ -1914,7 +3087,11 @@ fn ensure_built(
 
 fn build(app: &Application) -> Rc<RefCell<App>> {
     let provider = gtk4::CssProvider::new();
+    #[cfg(feature = "gtk4-modern")]
     provider.load_from_string(CSS);
+    #[cfg(not(feature = "gtk4-modern"))]
+    #[allow(deprecated)]
+    provider.load_from_data(CSS);
     if let Some(display) = gtk4::gdk::Display::default() {
         gtk4::style_context_add_provider_for_display(
             &display,
@@ -1932,57 +3109,110 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         .default_height(config.window_height)
         .build();
 
-    // Header bar: open/folder left, centered transport, search+settings right.
+    // Header bar: flat file actions left, centered hero Play/Pause transport,
+    // filter + menu + settings right.
     let header = gtk4::HeaderBar::new();
     let open_btn = Button::from_icon_name("document-open-symbolic");
+    open_btn.add_css_class("flat");
     open_btn.set_tooltip_text(Some("Open files… (Ctrl+O)"));
     let folder_btn = Button::from_icon_name("folder-open-symbolic");
+    folder_btn.add_css_class("flat");
     folder_btn.set_tooltip_text(Some("Open folder…"));
     header.pack_start(&open_btn);
     header.pack_start(&folder_btn);
 
-    let transport = GtkBox::new(Orientation::Horizontal, 6);
+    let transport = GtkBox::new(Orientation::Horizontal, 4);
+    transport.set_valign(gtk4::Align::Center);
+    transport.set_margin_start(6);
+    transport.set_margin_end(6);
     let prev_btn = Button::from_icon_name("media-skip-backward-symbolic");
+    prev_btn.add_css_class("flat");
+    prev_btn.add_css_class("circular");
     let play_btn = Button::from_icon_name("media-playback-start-symbolic");
-    play_btn.add_css_class("suggested-action");
-    let stop_btn = Button::from_icon_name("media-playback-stop-symbolic");
+    play_btn.add_css_class("play-hero");
     let next_btn = Button::from_icon_name("media-skip-forward-symbolic");
+    next_btn.add_css_class("flat");
+    next_btn.add_css_class("circular");
+    let stop_btn = Button::from_icon_name("media-playback-stop-symbolic");
+    stop_btn.add_css_class("flat");
+    stop_btn.add_css_class("circular");
+    stop_btn.add_css_class("stop-subtle");
     prev_btn.set_tooltip_text(Some("Previous track"));
     play_btn.set_tooltip_text(Some("Play / pause (Space)"));
-    stop_btn.set_tooltip_text(Some("Stop"));
     next_btn.set_tooltip_text(Some("Next track"));
+    stop_btn.set_tooltip_text(Some("Stop"));
     transport.append(&prev_btn);
     transport.append(&play_btn);
-    transport.append(&stop_btn);
     transport.append(&next_btn);
+    transport.append(&stop_btn);
     header.set_title_widget(Some(&transport));
 
     let search_entry = SearchEntry::new();
-    search_entry.set_placeholder_text(Some("Filter playlist…"));
-    search_entry.set_size_request(190, -1);
+    search_entry.set_placeholder_text(Some("Filter…"));
+    search_entry.set_size_request(155, -1);
+
+    let primary_menu = gtk4::gio::Menu::new();
+    {
+        let sec_track = gtk4::gio::Menu::new();
+        sec_track.append(Some("Edit Track Tags… (Ctrl+E)"), Some("win.edit-tags"));
+        primary_menu.append_section(None, &sec_track);
+
+        let sec_pl = gtk4::gio::Menu::new();
+        sec_pl.append(Some("Export Playlist (M3U8)…"), Some("win.export-playlist"));
+        sec_pl.append(Some("Rename Playlist…"), Some("win.rename-playlist"));
+        sec_pl.append(Some("Clear Playlist"), Some("win.clear-playlist"));
+        primary_menu.append_section(None, &sec_pl);
+    }
+    let menu_btn = MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .menu_model(&primary_menu)
+        .tooltip_text("Track & playlist actions")
+        .build();
+    menu_btn.add_css_class("flat");
+
     let settings_btn = Button::from_icon_name("preferences-system-symbolic");
+    settings_btn.add_css_class("flat");
     settings_btn.set_tooltip_text(Some("Settings"));
+
+    header.pack_end(&menu_btn);
     header.pack_end(&settings_btn);
     header.pack_end(&search_entry);
     window.set_titlebar(Some(&header));
 
-    let vbox = GtkBox::new(Orientation::Vertical, 6);
+    let vbox = GtkBox::new(Orientation::Vertical, 4);
     vbox.set_margin_top(6);
-    vbox.set_margin_bottom(6);
+    vbox.set_margin_bottom(8);
     vbox.set_margin_start(12);
     vbox.set_margin_end(12);
 
-    // Now-playing strip: cover, title/artist + seek, time, volume, export.
-    let strip = GtkBox::new(Orientation::Horizontal, 12);
+    // Now-playing strip: fixed rounded cover frame, title/artist + seek/time, volume + dB reset.
+    let strip = GtkBox::new(Orientation::Horizontal, 14);
     strip.add_css_class("nowplaying-strip");
+
+    let cover_fallback = Image::from_icon_name("audio-x-generic-symbolic");
+    cover_fallback.set_pixel_size(22);
+    cover_fallback.add_css_class("dim-label");
     let cover_pic = gtk4::Picture::new();
-    cover_pic.set_size_request(48, 48);
+    cover_pic.set_size_request(52, 52);
     cover_pic.set_visible(false);
     cover_pic.set_can_shrink(true);
-    cover_pic.set_content_fit(gtk4::ContentFit::Contain);
+    #[cfg(feature = "gtk4-modern")]
+    cover_pic.set_content_fit(gtk4::ContentFit::Cover);
+    #[cfg(not(feature = "gtk4-modern"))]
+    #[allow(deprecated)]
+    cover_pic.set_keep_aspect_ratio(true);
     cover_pic.add_css_class("nowplaying-cover");
 
-    let np_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let cover_frame = Overlay::new();
+    cover_frame.set_size_request(52, 52);
+    cover_frame.set_halign(gtk4::Align::Start);
+    cover_frame.set_valign(gtk4::Align::Center);
+    cover_frame.set_overflow(Overflow::Hidden);
+    cover_frame.add_css_class("nowplaying-cover-frame");
+    cover_frame.set_child(Some(&cover_fallback));
+    cover_frame.add_overlay(&cover_pic);
+
+    let np_vbox = GtkBox::new(Orientation::Vertical, 1);
     let np_title_label = Label::new(Some("No track loaded"));
     np_title_label.set_xalign(0.0);
     np_title_label.add_css_class("nowplaying-title");
@@ -1994,35 +3224,59 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     np_vbox.append(&np_title_label);
     np_vbox.append(&np_artist_label);
 
+    let elapsed_label = Label::new(Some("0:00"));
+    elapsed_label.add_css_class("time-label");
+    elapsed_label.add_css_class("dim-label");
+    elapsed_label.set_width_chars(4);
+    elapsed_label.set_xalign(0.0);
+
     let seek_adj = Adjustment::new(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
     let seek_scale = Scale::new(Orientation::Horizontal, Some(&seek_adj));
     seek_scale.set_hexpand(true);
     seek_scale.set_draw_value(false);
 
+    let duration_label = Label::new(Some("0:00"));
+    duration_label.add_css_class("time-label");
+    duration_label.add_css_class("dim-label");
+    duration_label.set_width_chars(4);
+    duration_label.set_xalign(1.0);
+
+    let seek_row = GtkBox::new(Orientation::Horizontal, 8);
+    seek_row.set_valign(gtk4::Align::Center);
+    seek_row.append(&elapsed_label);
+    seek_row.append(&seek_scale);
+    seek_row.append(&duration_label);
+
     let strip_mid = GtkBox::new(Orientation::Vertical, 4);
     strip_mid.set_hexpand(true);
+    strip_mid.set_valign(gtk4::Align::Center);
     strip_mid.append(&np_vbox);
-    strip_mid.append(&seek_scale);
+    strip_mid.append(&seek_row);
 
-    let time_label = Label::new(Some("0:00 / 0:00"));
-    time_label.add_css_class("time-label");
-    let vol_icon = gtk4::Image::from_icon_name("audio-volume-high-symbolic");
-    vol_icon.set_icon_size(gtk4::IconSize::Normal);
-    vol_icon.add_css_class("nowplaying-artist");
-    vol_icon.set_tooltip_text(Some("Volume"));
+    let vol_box = GtkBox::new(Orientation::Horizontal, 4);
+    vol_box.set_valign(gtk4::Align::Center);
+    let vol_btn = Button::from_icon_name("audio-volume-high-symbolic");
+    vol_btn.add_css_class("flat");
+    vol_btn.add_css_class("circular");
+    vol_btn.set_tooltip_text(Some("Mute / unmute"));
     let volume_adj = Adjustment::new(config.volume_db, -40.0, 12.0, 0.5, 0.0, 0.0);
     let volume_scale = Scale::new(Orientation::Horizontal, Some(&volume_adj));
     volume_scale.set_draw_value(false);
-    volume_scale.set_size_request(140, -1);
-    let export_btn = Button::from_icon_name("document-save-symbolic");
-    export_btn.set_tooltip_text(Some("Export playlist as m3u8…"));
+    volume_scale.set_size_request(112, -1);
+    let vol_db_btn = Button::with_label(&format_volume_badge(config.volume_db));
+    vol_db_btn.add_css_class("flat");
+    vol_db_btn.add_css_class("time-label");
+    vol_db_btn.add_css_class("dim-label");
+    vol_db_btn.add_css_class("vol-badge");
+    vol_db_btn.set_tooltip_text(Some("Click to reset volume to 0.0 dB (unity)"));
 
-    strip.append(&cover_pic);
+    vol_box.append(&vol_btn);
+    vol_box.append(&volume_scale);
+    vol_box.append(&vol_db_btn);
+
+    strip.append(&cover_frame);
     strip.append(&strip_mid);
-    strip.append(&time_label);
-    strip.append(&vol_icon);
-    strip.append(&volume_scale);
-    strip.append(&export_btn);
+    strip.append(&vol_box);
     vbox.append(&strip);
 
     let notebook = Notebook::new();
@@ -2030,10 +3284,23 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     notebook.set_vexpand(true);
     vbox.append(&notebook);
 
-    let status_label = Label::new(Some("Stopped • no track loaded"));
-    status_label.set_xalign(0.0);
-    status_label.add_css_class("statusbar");
-    vbox.append(&status_label);
+    let statusbar = GtkBox::new(Orientation::Horizontal, 8);
+    statusbar.add_css_class("statusbar");
+    let status_badge = Label::new(Some("IDLE"));
+    status_badge.add_css_class("status-pill");
+    status_badge.add_css_class("badge-idle");
+    let status_state_label = Label::new(Some("Stopped • no track loaded"));
+    status_state_label.set_xalign(0.0);
+    status_state_label.set_hexpand(true);
+    status_state_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    let status_format_label = Label::new(Some("Empty playlist"));
+    status_format_label.set_xalign(1.0);
+    status_format_label.add_css_class("time-label");
+    status_format_label.add_css_class("dim-label");
+    statusbar.append(&status_badge);
+    statusbar.append(&status_state_label);
+    statusbar.append(&status_format_label);
+    vbox.append(&statusbar);
 
     window.set_child(Some(&vbox));
 
@@ -2058,8 +3325,14 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         play_btn: play_btn.clone(),
         seek_adj: seek_adj.clone(),
         volume_adj: volume_adj.clone(),
-        status_label: status_label.clone(),
-        time_label: time_label.clone(),
+        vol_btn: vol_btn.clone(),
+        vol_db_btn: vol_db_btn.clone(),
+        pre_mute_volume_db: None,
+        status_badge: status_badge.clone(),
+        status_state_label: status_state_label.clone(),
+        status_format_label: status_format_label.clone(),
+        elapsed_label: elapsed_label.clone(),
+        duration_label: duration_label.clone(),
         np_title_label: np_title_label.clone(),
         np_artist_label: np_artist_label.clone(),
         search_query: search_query.clone(),
@@ -2078,6 +3351,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         cover_gen: 0,
         startup_cued: false,
     };
+    state.sync_volume_widgets(config.volume_db);
     let rc = Rc::new(RefCell::new(state));
 
     // Initial playlists from config.
@@ -2139,6 +3413,8 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     // "+" tab button in the notebook action area.
     {
         let plus = Button::with_label("+");
+        plus.add_css_class("flat");
+        plus.set_tooltip_text(Some("New playlist tab"));
         let rc2 = rc.clone();
         plus.connect_clicked(move |_| {
             let mut app = rc2.borrow_mut();
@@ -2153,6 +3429,54 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
             app.dirty = true;
         });
         notebook.set_action_widget(&plus, gtk4::PackType::End);
+    }
+
+    // Window actions for HeaderBar menu and row context menu.
+    {
+        let add_win_action = |name: &str, cb: Box<dyn Fn()>| {
+            let action = gtk4::gio::SimpleAction::new(name, None);
+            action.connect_activate(move |_, _| cb());
+            window.add_action(&action);
+        };
+        {
+            let rc2 = rc.clone();
+            add_win_action("edit-tags", Box::new(move || open_tag_editor(rc2.clone())));
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
+                "export-playlist",
+                Box::new(move || export_playlist_dialog(rc2.clone())),
+            );
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
+                "rename-playlist",
+                Box::new(move || open_rename_playlist_dialog(rc2.clone())),
+            );
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
+                "clear-playlist",
+                Box::new(move || rc2.borrow_mut().clear_active_playlist()),
+            );
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
+                "play-selected",
+                Box::new(move || rc2.borrow_mut().play_selected_in_active()),
+            );
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
+                "remove-selected",
+                Box::new(move || rc2.borrow_mut().remove_selected()),
+            );
+        }
     }
 
     // Toolbar wiring.
@@ -2171,9 +3495,11 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     {
         let rc2 = rc.clone();
         stop_btn.connect_clicked(move |_| {
-            if let Some(p) = &rc2.borrow().player {
+            let mut app = rc2.borrow_mut();
+            if let Some(p) = &app.player {
                 p.stop();
             }
+            app.set_playing_track(None, false);
         });
     }
     {
@@ -2198,7 +3524,11 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     }
     {
         let rc2 = rc.clone();
-        export_btn.connect_clicked(move |_| export_playlist_dialog(rc2.clone()));
+        vol_btn.connect_clicked(move |_| rc2.borrow_mut().toggle_mute());
+    }
+    {
+        let adj = volume_adj.clone();
+        vol_db_btn.connect_clicked(move |_| adj.set_value(0.0));
     }
     {
         // Seek drag detection via button press/release on the scale
@@ -2237,6 +3567,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
             if let Some(m) = &app.mpris {
                 m.set_volume(db_to_gain_pub(db));
             }
+            app.sync_volume_widgets(db);
             app.dirty = true;
         });
     }
@@ -2256,7 +3587,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         });
     }
 
-    // Keyboard: Space toggle, Delete removes row, Ctrl+O opens.
+    // Keyboard: Space toggle, Delete removes row, Ctrl+O opens, Ctrl+E edits tags.
     {
         let rc2 = rc.clone();
         let key_ctl = EventControllerKey::new();
@@ -2285,6 +3616,10 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
                 open_files_dialog(rc2.clone());
                 return Propagation::Stop;
             }
+            if modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK) && keyval == Key::e {
+                open_tag_editor(rc2.clone());
+                return Propagation::Stop;
+            }
             Propagation::Proceed
         });
         window.add_controller(key_ctl);
@@ -2296,6 +3631,9 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         window.connect_close_request(move |_| {
             let mut app = rc2.borrow_mut();
             app.save_config();
+            for pl in &app.playlists {
+                pl.row_popover.unparent();
+            }
             app.player = None;
             Propagation::Proceed
         });
@@ -2316,6 +3654,43 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
 
 fn db_to_gain_pub(db: f64) -> f64 {
     muktosur_core::dsp::db_to_gain(db)
+}
+
+fn format_sample_rate_khz(rate: u32) -> String {
+    if rate >= 1000 && rate % 1000 == 0 {
+        format!("{} kHz", rate / 1000)
+    } else if rate >= 1000 && rate % 100 == 0 {
+        format!("{:.1} kHz", rate as f64 / 1000.0)
+    } else {
+        format!("{rate} Hz")
+    }
+}
+
+fn format_volume_badge(db: f64) -> String {
+    if db <= -39.9 {
+        "Muted".to_string()
+    } else if db.abs() < 0.05 {
+        "0.0 dB".to_string()
+    } else {
+        format!("{db:+.1} dB")
+    }
+}
+
+fn classify_status_badge(
+    hw_path: bool,
+    dsp_off: bool,
+    out_rate: u32,
+    src_rate: u32,
+) -> (&'static str, StatusBadgeKind) {
+    if hw_path && dsp_off && (out_rate == 0 || out_rate == src_rate) {
+        ("BIT-PERFECT", StatusBadgeKind::BitPerfect)
+    } else if out_rate != 0 && out_rate != src_rate {
+        ("RESAMPLED", StatusBadgeKind::Warning)
+    } else if !hw_path {
+        ("SHARED", StatusBadgeKind::Warning)
+    } else {
+        ("DSP ACTIVE", StatusBadgeKind::DspActive)
+    }
 }
 
 #[cfg(test)]
@@ -2347,5 +3722,38 @@ mod tests {
         assert!(eq_kind_uses_gain(EqBandKind::HighShelf));
         assert!(!eq_kind_uses_gain(EqBandKind::LowPass));
         assert!(!eq_kind_uses_gain(EqBandKind::HighPass));
+    }
+
+    #[test]
+    fn formatters_and_status_badges_match_expected() {
+        assert_eq!(format_sample_rate_khz(44_100), "44.1 kHz");
+        assert_eq!(format_sample_rate_khz(48_000), "48 kHz");
+        assert_eq!(format_sample_rate_khz(96_000), "96 kHz");
+        assert_eq!(format_sample_rate_khz(22_050), "22050 Hz");
+
+        assert_eq!(format_volume_badge(-40.0), "Muted");
+        assert_eq!(format_volume_badge(0.0), "0.0 dB");
+        assert_eq!(format_volume_badge(-6.5), "-6.5 dB");
+        assert_volume_plus();
+    }
+
+    fn assert_volume_plus() {
+        assert_eq!(format_volume_badge(3.0), "+3.0 dB");
+        assert_eq!(
+            classify_status_badge(true, true, 44_100, 44_100),
+            ("BIT-PERFECT", StatusBadgeKind::BitPerfect)
+        );
+        assert_eq!(
+            classify_status_badge(true, true, 48_000, 44_100),
+            ("RESAMPLED", StatusBadgeKind::Warning)
+        );
+        assert_eq!(
+            classify_status_badge(false, true, 48_000, 48_000),
+            ("SHARED", StatusBadgeKind::Warning)
+        );
+        assert_eq!(
+            classify_status_badge(true, false, 96_000, 96_000),
+            ("DSP ACTIVE", StatusBadgeKind::DspActive)
+        );
     }
 }

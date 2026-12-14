@@ -10,14 +10,20 @@ pub mod cue {
         pub number: u32,
         pub title: Option<String>,
         pub artist: Option<String>,
-        /// Start position in CD frames (75 per second).
+        /// Start position (`INDEX 01`) in CD frames (75 per second).
         pub start_cd_frames: u64,
+        /// Optional pregap start (`INDEX 00`) in the same file, in CD frames.
+        /// Marks the end of the preceding track in this file when present.
+        pub pregap_cd_frames: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq)]
     pub struct CueFile {
         pub file: String,
         pub tracks: Vec<CueTrack>,
+        /// Trailing pregap (`INDEX 00`) belonging to the first track of the
+        /// following `FILE` in multi-file EAC CUE sheets.
+        pub trailing_pregap_cd_frames: Option<u64>,
     }
 
     #[derive(Debug, Clone, PartialEq, Default)]
@@ -47,6 +53,8 @@ pub mod cue {
     pub fn parse_cue(text: &str) -> Result<CueSheet, String> {
         let mut sheet = CueSheet::default();
         let mut in_track = false;
+        let mut last_has_index01 = false;
+        let mut carried_track: Option<CueTrack> = None;
 
         for raw_line in text.lines() {
             let line = raw_line.trim();
@@ -57,6 +65,20 @@ pub mod cue {
             let cmd = &line[..cmd_end];
             match cmd {
                 "FILE" => {
+                    // If the previous FILE closed with a TRACK that only had
+                    // INDEX 00 (no INDEX 01), its audio up to INDEX 00 closes
+                    // the previous file and the track's metadata/INDEX 01 lives
+                    // in this next FILE.
+                    if let Some(prev_file) = sheet.files.last_mut() {
+                        if !last_has_index01 {
+                            if let Some(mut pending) = prev_file.tracks.pop() {
+                                if let Some(pregap) = pending.pregap_cd_frames.take() {
+                                    prev_file.trailing_pregap_cd_frames = Some(pregap);
+                                }
+                                carried_track = Some(pending);
+                            }
+                        }
+                    }
                     let rest = line[cmd_end..].trim();
                     let name = if let Some(after) = rest.strip_prefix('"') {
                         match after.find('"') {
@@ -72,8 +94,10 @@ pub mod cue {
                     sheet.files.push(CueFile {
                         file: name,
                         tracks: Vec::new(),
+                        trailing_pregap_cd_frames: None,
                     });
                     in_track = false;
+                    last_has_index01 = false;
                 }
                 "TITLE" | "PERFORMER" => {
                     let value = unquote(&line[cmd_end..]);
@@ -104,26 +128,46 @@ pub mod cue {
                         sheet.files.push(CueFile {
                             file: String::new(),
                             tracks: Vec::new(),
+                            trailing_pregap_cd_frames: None,
                         });
                     }
-                    sheet.files.last_mut().unwrap().tracks.push(CueTrack {
-                        number,
-                        title: None,
-                        artist: None,
-                        start_cd_frames: 0,
-                    });
+                    let mut track = match carried_track.take() {
+                        Some(c) if c.number == number => c,
+                        _ => CueTrack {
+                            number,
+                            title: None,
+                            artist: None,
+                            start_cd_frames: 0,
+                            pregap_cd_frames: None,
+                        },
+                    };
+                    track.number = number;
+                    sheet.files.last_mut().unwrap().tracks.push(track);
                     in_track = true;
+                    last_has_index01 = false;
                 }
                 "INDEX" => {
                     let mut parts = line.split_whitespace();
                     let _ = parts.next();
-                    let is_main = parts.next() == Some("01");
-                    if is_main {
-                        if let Some(start) = parts.next().and_then(parse_time) {
-                            if let Some(track) =
-                                sheet.files.last_mut().and_then(|f| f.tracks.last_mut())
-                            {
-                                track.start_cd_frames = start;
+                    let idx_num = parts.next();
+                    if let Some(frames) = parts.next().and_then(parse_time) {
+                        if let Some(cur_file) = sheet.files.last_mut() {
+                            if cur_file.tracks.is_empty() {
+                                if let Some(c) = carried_track.take() {
+                                    cur_file.tracks.push(c);
+                                }
+                            }
+                            if let Some(track) = cur_file.tracks.last_mut() {
+                                match idx_num {
+                                    Some("00") => {
+                                        track.pregap_cd_frames = Some(frames);
+                                    }
+                                    Some("01") => {
+                                        track.start_cd_frames = frames;
+                                        last_has_index01 = true;
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -261,6 +305,42 @@ FILE "album rip.flac" WAVE
         assert_eq!(tracks[1].title.as_deref(), Some("Second Song"));
         // 3*60*75 + 24*75 + 32
         assert_eq!(tracks[1].start_cd_frames, 15_332);
+    }
+
+    #[test]
+    fn parses_single_file_and_multifile_cue_index00_pregaps() {
+        let text = r#"TITLE "Mixed Album"
+PERFORMER "Various"
+FILE "01 - Opening.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Track One"
+    INDEX 01 00:00:00
+  TRACK 02 AUDIO
+    TITLE "Track Two"
+    INDEX 00 04:00:00
+FILE "02 - Track Two.flac" WAVE
+  TRACK 02 AUDIO
+    INDEX 01 00:00:00
+  TRACK 03 AUDIO
+    TITLE "Track Three"
+    INDEX 00 03:00:00
+    INDEX 01 03:02:00
+"#;
+        let sheet = cue::parse_cue(text).unwrap();
+        assert_eq!(sheet.files.len(), 2);
+        // File 1 has only Track 01, with trailing pregap at 04:00:00 (18_000 CD frames).
+        assert_eq!(sheet.files[0].tracks.len(), 1);
+        assert_eq!(sheet.files[0].tracks[0].title.as_deref(), Some("Track One"));
+        assert_eq!(sheet.files[0].trailing_pregap_cd_frames, Some(18_000));
+        // File 2 inherits Track 02's title from File 1's pregap block and parses Track 03's INDEX 00.
+        assert_eq!(sheet.files[1].tracks.len(), 2);
+        assert_eq!(sheet.files[1].tracks[0].number, 2);
+        assert_eq!(sheet.files[1].tracks[0].title.as_deref(), Some("Track Two"));
+        assert_eq!(sheet.files[1].tracks[0].start_cd_frames, 0);
+        assert_eq!(sheet.files[1].tracks[0].pregap_cd_frames, None);
+        assert_eq!(sheet.files[1].tracks[1].number, 3);
+        assert_eq!(sheet.files[1].tracks[1].pregap_cd_frames, Some(13_500));
+        assert_eq!(sheet.files[1].tracks[1].start_cd_frames, 13_650);
     }
 
     #[test]

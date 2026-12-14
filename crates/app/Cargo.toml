@@ -11,15 +11,19 @@ name = "muktosur"
 path = "src/main.rs"
 
 [features]
+default = ["gtk4-modern", "pipewire"]
+# Modern GTK 4.14 APIs and PipeWire 0.3.49+ requested() hint.
+# Disable (`--no-default-features --features gui[,pipewire]`) for Debian 12 / Ubuntu 22.04.
+gtk4-modern = ["gtk4/v4_14", "muktosur-audio/pipewire-0_3_49"]
+# Native PipeWire backend (needs libpipewire >= 0.3.65; Ubuntu 22.04 uses Pulse/ALSA).
+pipewire = ["muktosur-audio/pipewire"]
 # GTK4 GUI; needs libgtk-4-dev (sudo apt install libgtk-4-dev).
-# v4_14 matches Mint 22.3 / Ubuntu 24.04. Broadening to 22.04/Debian 12
-# later means dropping this to v4_6 and using FileChooserNative.
 gui = ["dep:gtk4"]
 
 [dependencies]
 muktosur-core = { path = "../core" }
-muktosur-audio = { path = "../audio", features = ["alsa", "pulse", "pipewire", "opus", "wavpack"] }
-gtk4 = { version = "0.10", features = ["v4_14"], optional = true }
+muktosur-audio = { path = "../audio", features = ["alsa", "pulse", "opus", "wavpack"] }
+gtk4 = { version = "0.10", features = ["v4_6"], optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 directories = "6"
@@ -61,3 +65,33 @@ output for a bit-perfect signal path, exclusive-mode device
 reservation, shared-mode PulseAudio fallback, gapless playback,
 CUE/M3U8 playlists, ReplayGain, parametric EQ and crossfeed.
 """
+
+# Debian 13 (trixie): shares the t64 ABI and GTK >= 4.14 runtime deps.
+[package.metadata.deb.variants.debian13]
+
+# Debian 12 (bookworm): pre-t64 names, glibc 2.36, GTK 4.8.
+# Build inside a bookworm container with:
+#   cargo deb -p muktosur-app --no-default-features --features gui --variant debian12
+[package.metadata.deb.variants.debian12]
+depends = [
+    "libc6 (>= 2.36)",
+    "libgcc-s1",
+    "libgtk-4-1 (>= 4.6)",
+    "libglib2.0-0",
+    "libasound2",
+    "libpipewire-0.3-0",
+    "libpulse0",
+]
+
+# Ubuntu 22.04 (jammy): pre-t64 names, glibc 2.35, GTK 4.6.
+# Build inside a jammy container with:
+#   cargo deb -p muktosur-app --no-default-features --features gui --variant ubuntu22
+[package.metadata.deb.variants.ubuntu22]
+depends = [
+    "libc6 (>= 2.35)",
+    "libgcc-s1",
+    "libgtk-4-1 (>= 4.6)",
+    "libglib2.0-0",
+    "libasound2",
+    "libpulse0",
+]
