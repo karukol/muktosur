@@ -510,3 +510,15 @@ reopen-correctness cluster; all fixed here:
 - Tests: +2 (87 passed, 5 ignored): library_roots config round-trip,
   root-overlap dedupe over a temp tree. Deferred, as before: removing
   individual library/CUE rows does not persist (per-file granularity).
+
+### Phase 2b: library tree view (2026-12-15)
+
+- The Library tab now renders an Artist -> Album -> Track tree
+  (`TreeListModel` + `TreeExpander` columns) instead of a flat list;
+  headers toggle expansion on double-click, search auto-expands and
+  keeps matching ancestors visible. Tracks keep identity with the flat
+  queue list, so playback/queue/MPRIS paths are unchanged.
+- Tree APIs are GTK 4.10+, so the tree is gated to `gtk4-modern`; the
+  base 4.6 build keeps the flat sorted library (same queue semantics).
+- New `LibraryNode` GObject + grouping builder with unit tests
+  (89 passed, 5 ignored).

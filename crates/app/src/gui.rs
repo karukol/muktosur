@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "gtk4-modern")]
+use crate::library_node::{build_library_roots, LibraryNode, KIND_ALBUM, KIND_ARTIST, KIND_TRACK};
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
@@ -262,6 +264,13 @@ columnview row:selected:focus {
     color: @accent;
     font-weight: 700;
 }
+.tree-artist {
+    font-weight: 700;
+}
+.tree-album {
+    font-weight: 600;
+    opacity: 0.85;
+}
 
 .empty-state-title {
     font-weight: 700;
@@ -386,6 +395,8 @@ const LIBRARY_PLAYLIST_ID: u64 = u64::MAX;
 struct Playlist {
     id: u64,
     page: Overlay,
+    /// Tree model over `store` (Library tab only; `None` for playlists).
+    tree_model: Option<gtk4::TreeListModel>,
     store: gtk4::gio::ListStore,
     filter: CustomFilter,
     sort_model: SortListModel,
@@ -466,6 +477,9 @@ struct App {
     /// `(playlist index, item count) -> summary`: item durations never
     /// mutate in place, so count changes are sufficient cache invalidation.
     summary_cache: Option<(usize, u32, String)>,
+    /// Flat track list backing the Library tab (sorted artist/album/title).
+    lib_tracks: Vec<TrackObject>,
+    lib_autoexpand: bool,
     last_badge_kind: Option<StatusBadgeKind>,
 }
 
@@ -967,6 +981,185 @@ fn label_factory(
     factory
 }
 
+#[cfg(feature = "gtk4-modern")]
+fn library_node_of(item: &gtk4::ListItem) -> Option<LibraryNode> {
+    let row = item.item()?.downcast::<gtk4::TreeListRow>().ok()?;
+    row.item()?.downcast::<LibraryNode>().ok()
+}
+
+#[cfg(feature = "gtk4-modern")]
+fn library_expander_factory(
+    selection: SingleSelection,
+    cell_hit: Rc<Cell<bool>>,
+) -> SignalListItemFactory {
+    let factory = SignalListItemFactory::new();
+    let active_sigs: Rc<RefCell<HashMap<gtk4::ListItem, (TrackObject, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+
+    factory.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let bx = GtkBox::new(Orientation::Horizontal, 0);
+        bx.set_hexpand(true);
+        bx.set_vexpand(true);
+        bx.set_margin_top(3);
+        bx.set_margin_bottom(3);
+        bx.set_margin_start(4);
+        bx.set_margin_end(4);
+        let expander = gtk4::TreeExpander::new();
+        let row = item.item().and_downcast::<gtk4::TreeListRow>();
+        expander.set_list_row(row.as_ref());
+        let icon = Image::from_icon_name("media-playback-start-symbolic");
+        icon.set_pixel_size(14);
+        icon.add_css_class("playing-icon");
+        icon.set_visible(false);
+        bx.append(&expander);
+        bx.append(&icon);
+        bind_row_right_click(&bx, item, &selection, &cell_hit);
+        item.set_child(Some(&bx));
+    });
+
+    let sigs_bind = active_sigs.clone();
+    factory.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let Some(bx) = item.child().and_downcast::<GtkBox>() else {
+            return;
+        };
+        let Some(icon) = bx.last_child().and_downcast::<Image>() else {
+            return;
+        };
+        if let Some((old_obj, sig)) = sigs_bind.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+        icon.set_visible(false);
+        if let Some(node) = library_node_of(item) {
+            if let Some(track) = node.track() {
+                let icon_c = icon.clone();
+                let sync = move |playing: bool| icon_c.set_visible(playing);
+                sync(track.playing());
+                let sig = track.connect_playing_notify(move |o| sync(o.playing()));
+                sigs_bind.borrow_mut().insert(item.clone(), (track, sig));
+            }
+        }
+    });
+
+    factory.connect_unbind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        if let Some((old_obj, sig)) = active_sigs.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+    });
+
+    factory
+}
+
+#[cfg(feature = "gtk4-modern")]
+fn library_label_factory(
+    property: &'static str,
+    selection: SingleSelection,
+    cell_hit: Rc<Cell<bool>>,
+    dim: bool,
+) -> SignalListItemFactory {
+    let factory = SignalListItemFactory::new();
+    let active_sigs: Rc<RefCell<HashMap<gtk4::ListItem, (TrackObject, glib::SignalHandlerId)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
+
+    factory.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let label = Label::new(None);
+        label.set_hexpand(true);
+        label.set_vexpand(true);
+        label.set_margin_top(3);
+        label.set_margin_bottom(3);
+        label.set_margin_start(4);
+        label.set_margin_end(4);
+        if property == "duration-text" {
+            label.set_xalign(1.0);
+            label.add_css_class("time-label");
+        } else {
+            label.set_xalign(0.0);
+        }
+        if dim {
+            label.add_css_class("dim-label");
+        }
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        bind_row_right_click(&label, item, &selection, &cell_hit);
+        item.set_child(Some(&label));
+    });
+
+    let sigs_bind = active_sigs.clone();
+    factory.connect_bind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        let Some(label) = item.child().and_downcast::<Label>() else {
+            return;
+        };
+        if let Some((old_obj, sig)) = sigs_bind.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+        for cls in ["tree-artist", "tree-album", "playing-title"] {
+            if label.has_css_class(cls) {
+                label.remove_css_class(cls);
+            }
+        }
+        let Some(node) = library_node_of(item) else {
+            label.set_text("");
+            return;
+        };
+        match (property, node.kind()) {
+            ("title", KIND_ARTIST) => {
+                label.set_text(&node.label());
+                label.add_css_class("tree-artist");
+            }
+            ("title", KIND_ALBUM) => {
+                label.set_text(&node.label());
+                label.add_css_class("tree-album");
+            }
+            ("title", KIND_TRACK) => {
+                if let Some(track) = node.track() {
+                    label.set_text(&track.title());
+                    let apply_cls = {
+                        let lbl = label.clone();
+                        move |playing: bool| {
+                            if playing {
+                                lbl.add_css_class("playing-title");
+                            } else if lbl.has_css_class("playing-title") {
+                                lbl.remove_css_class("playing-title");
+                            }
+                        }
+                    };
+                    apply_cls(track.playing());
+                    let sig = track.connect_playing_notify(move |o| apply_cls(o.playing()));
+                    sigs_bind.borrow_mut().insert(item.clone(), (track, sig));
+                }
+            }
+            ("artist", KIND_TRACK) => {
+                if let Some(track) = node.track() {
+                    label.set_text(&track.artist());
+                }
+            }
+            ("album", KIND_TRACK) => {
+                if let Some(track) = node.track() {
+                    label.set_text(&track.album());
+                }
+            }
+            ("duration-text", KIND_TRACK) => {
+                if let Some(track) = node.track() {
+                    label.set_text(&track.property::<String>("duration-text"));
+                }
+            }
+            _ => label.set_text(""),
+        }
+    });
+
+    factory.connect_unbind(move |_, item| {
+        let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        if let Some((old_obj, sig)) = active_sigs.borrow_mut().remove(item) {
+            old_obj.disconnect(sig);
+        }
+    });
+
+    factory
+}
+
 fn build_row_context_menu() -> gtk4::gio::Menu {
     let menu = gtk4::gio::Menu::new();
     let sec1 = gtk4::gio::Menu::new();
@@ -1209,6 +1402,7 @@ impl App {
         self.playlists.push(Playlist {
             id,
             page: page_overlay,
+            tree_model: None,
             store,
             filter,
             sort_model,
@@ -1222,6 +1416,226 @@ impl App {
         });
         self.sync_tab_close_buttons();
         idx
+    }
+
+    /// Library tab constructor: same Playlist shell as regular playlists,
+    /// but the model chain is root store -> TreeListModel -> filter ->
+    /// selection, and rows render artist/album headers with expanders.
+    /// Loaded tracks live in `App::lib_tracks` (see tick routing).
+    fn add_library_playlist(&mut self, rc: &Rc<RefCell<App>>, name: String) -> usize {
+        // GtkTreeListModel/TreeExpander need GTK 4.10+; the base (4.6)
+        // build falls back to the flat sorted library.
+        #[cfg(not(feature = "gtk4-modern"))]
+        {
+            let idx = self.add_playlist_with_id(rc, name, LIBRARY_PLAYLIST_ID);
+            self.apply_library_sorter_flat(idx);
+            idx
+        }
+        #[cfg(feature = "gtk4-modern")]
+        {
+            let id = LIBRARY_PLAYLIST_ID;
+            let store = gtk4::gio::ListStore::new::<LibraryNode>();
+            let query_rc = self.search_query.clone();
+            let filter = CustomFilter::new(move |obj| {
+                let q = query_rc.borrow();
+                if q.is_empty() {
+                    return true;
+                }
+                let ql = q.to_lowercase();
+                let Some(row) = obj.downcast_ref::<gtk4::TreeListRow>() else {
+                    return true;
+                };
+                let Some(node) = row.item().and_downcast::<LibraryNode>() else {
+                    return true;
+                };
+                let matches = |t: &TrackObject| {
+                    t.title().to_lowercase().contains(&ql)
+                        || t.artist().to_lowercase().contains(&ql)
+                        || t.album().to_lowercase().contains(&ql)
+                };
+                match node.track() {
+                    Some(t) => matches(&t),
+                    None => {
+                        node.label().to_lowercase().contains(&ql)
+                            || node.any_track_matches(&matches)
+                    }
+                }
+            });
+            // Dummy sorter model kept for Playlist-shape compatibility; the
+            // tree order is fixed at build time.
+            let sort_model = SortListModel::new(Some(store.clone()), None::<CustomSorter>);
+            let tree_model = gtk4::TreeListModel::new(store.clone(), false, false, move |item| {
+                let node = item.downcast_ref::<LibraryNode>()?;
+                let children = node.children();
+                if children.is_empty() {
+                    None
+                } else {
+                    let child_store = gtk4::gio::ListStore::new::<LibraryNode>();
+                    for child in &children {
+                        child_store.append(child);
+                    }
+                    Some(child_store.upcast())
+                }
+            });
+            let filter_model = FilterListModel::new(Some(tree_model.clone()), Some(filter.clone()));
+            let selection = SingleSelection::new(Some(filter_model.clone()));
+            let view = ColumnView::new(Some(selection.clone()));
+            let cell_hit = Rc::new(Cell::new(false));
+
+            let exp_col = ColumnViewColumn::new(
+                Some(""),
+                Some(library_expander_factory(
+                    selection.clone(),
+                    cell_hit.clone(),
+                )),
+            );
+            exp_col.set_fixed_width(40);
+            exp_col.set_resizable(false);
+            view.append_column(&exp_col);
+
+            for (title, prop, dim, fixed_w) in [
+                ("Title", "title", false, None),
+                ("Artist", "artist", true, None),
+                ("Album", "album", true, None),
+                ("Duration", "duration-text", true, Some(74)),
+            ] {
+                let col = ColumnViewColumn::new(
+                    Some(title),
+                    Some(library_label_factory(
+                        prop,
+                        selection.clone(),
+                        cell_hit.clone(),
+                        dim,
+                    )),
+                );
+                if let Some(w) = fixed_w {
+                    col.set_fixed_width(w);
+                    col.set_resizable(false);
+                } else {
+                    col.set_expand(true);
+                    col.set_resizable(true);
+                }
+                view.append_column(&col);
+            }
+
+            let row_popover = PopoverMenu::from_model(Some(&build_row_context_menu()));
+            row_popover.set_parent(&view);
+            row_popover.set_has_arrow(false);
+            {
+                let right_click = GestureClick::builder().button(3).build();
+                let popover_c = row_popover.clone();
+                let fm_c = filter_model.clone();
+                let hit_c = cell_hit.clone();
+                right_click.connect_pressed(move |_, _, x, y| {
+                    let was_cell = hit_c.replace(false);
+                    if was_cell && fm_c.n_items() > 0 {
+                        popover_c.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(
+                            x as i32, y as i32, 1, 1,
+                        )));
+                        popover_c.popup();
+                    }
+                });
+                view.add_controller(right_click);
+            }
+
+            let scrolled = ScrolledWindow::builder()
+                .child(&view)
+                .hexpand(true)
+                .vexpand(true)
+                .build();
+
+            let empty_box = GtkBox::new(Orientation::Vertical, 8);
+            empty_box.set_halign(gtk4::Align::Center);
+            empty_box.set_valign(gtk4::Align::Center);
+            empty_box.set_can_target(false);
+            let empty_icon = Image::from_icon_name("folder-music-symbolic");
+            empty_icon.set_pixel_size(40);
+            empty_icon.add_css_class("dim-label");
+            let empty_title = Label::new(Some("Library is empty"));
+            empty_title.add_css_class("empty-state-title");
+            let empty_sub = Label::new(Some(
+                "Add a music folder in Settings \u{2192} Music Library",
+            ));
+            empty_sub.add_css_class("empty-state-sub");
+            empty_box.append(&empty_icon);
+            empty_box.append(&empty_title);
+            empty_box.append(&empty_sub);
+
+            let sync_empty = {
+                let empty_box = empty_box.clone();
+                let empty_title = empty_title.clone();
+                let empty_sub = empty_sub.clone();
+                let store = store.clone();
+                let fm = filter_model.clone();
+                move || {
+                    let show = fm.n_items() == 0;
+                    empty_box.set_visible(show);
+                    if show {
+                        if store.n_items() == 0 {
+                            empty_title.set_text("Library is empty");
+                            empty_sub
+                                .set_text("Add a music folder in Settings \u{2192} Music Library");
+                        } else {
+                            empty_title.set_text("No matching tracks");
+                            empty_sub.set_text("Clear or adjust the search filter");
+                        }
+                    }
+                }
+            };
+            sync_empty();
+            {
+                let sync = sync_empty.clone();
+                filter_model.connect_items_changed(move |_, _, _, _| sync());
+            }
+            {
+                let sync = sync_empty.clone();
+                store.connect_items_changed(move |_, _, _, _| sync());
+            }
+
+            let page_overlay = Overlay::new();
+            page_overlay.set_child(Some(&scrolled));
+            page_overlay.add_overlay(&empty_box);
+
+            {
+                let rc = rc.clone();
+                view.connect_activate(move |_, position| {
+                    rc.borrow_mut().play_track_at(id, position);
+                });
+            }
+
+            // Tab label with close button (hidden for the pinned library tab).
+            let tab_box = GtkBox::new(Orientation::Horizontal, 6);
+            let tab_label = Label::new(Some(&name));
+            tab_box.append(&tab_label);
+            let close_btn = Button::with_label("\u{00d7}");
+            {
+                let rc = rc.clone();
+                close_btn.connect_clicked(move |_| {
+                    rc.borrow_mut().close_playlist_by_id(id);
+                });
+            }
+            tab_box.append(&close_btn);
+
+            let idx = self.playlists.len();
+            self.notebook.append_page(&page_overlay, Some(&tab_box));
+            self.playlists.push(Playlist {
+                id,
+                page: page_overlay,
+                tree_model: Some(tree_model),
+                store: store.upcast(),
+                filter,
+                sort_model,
+                filter_model,
+                selection,
+                view,
+                tab_label,
+                close_btn,
+                row_popover,
+                generation: 0,
+            });
+            self.sync_tab_close_buttons();
+            idx
+        }
     }
 
     fn library_index(&self) -> Option<usize> {
@@ -1253,19 +1667,72 @@ impl App {
         );
         // Index 0 insertion shifts every other playlist by one.
         self.config.active_playlist += 1;
-        let idx = self.add_playlist_with_id(rc, "Library".to_string(), LIBRARY_PLAYLIST_ID);
+        let idx = self.add_library_playlist(rc, "Library".to_string());
         let pl = self.playlists.remove(idx);
         self.playlists.insert(0, pl);
         let page = self.playlists[0].page.clone();
         self.notebook.reorder_child(&page, Some(0));
-        self.apply_library_sorter();
         self.dirty = true;
     }
 
-    fn apply_library_sorter(&mut self) {
+    /// Rebuild the artist->album->track hierarchy from `lib_tracks`
+    /// (kept sorted by artist, album, title, path — the queue order).
+    fn rebuild_library_tree(&mut self) {
         let Some(idx) = self.library_index() else {
             return;
         };
+        self.lib_tracks.sort_by(|a, b| {
+            a.artist()
+                .cmp(&b.artist())
+                .then_with(|| a.album().cmp(&b.album()))
+                .then_with(|| a.title().cmp(&b.title()))
+                .then_with(|| a.path().cmp(&b.path()))
+        });
+        let store = &self.playlists[idx].store;
+        store.remove_all();
+        #[cfg(feature = "gtk4-modern")]
+        if self.playlists[idx].tree_model.is_some() {
+            for root in build_library_roots(&self.lib_tracks) {
+                store.append(&root);
+            }
+        } else {
+            for t in &self.lib_tracks {
+                store.append(t);
+            }
+        }
+        #[cfg(not(feature = "gtk4-modern"))]
+        for t in &self.lib_tracks {
+            store.append(t);
+        }
+    }
+
+    /// (Re)scan library roots into the Library tab (on-demand indexing:
+    /// nothing is cached on disk beyond the roots themselves).
+    fn scan_library(&mut self) {
+        let Some(idx) = self.library_index() else {
+            return;
+        };
+        if self.playing_playlist_id == Some(LIBRARY_PLAYLIST_ID) {
+            self.playing_playlist_id = None;
+            self.set_playing_track(None, false);
+            self.mpris_index = None;
+            self.last_index = None;
+            if let Some(p) = &self.player {
+                p.stop();
+            }
+        }
+        let paths = collect_library_paths(&self.config.library_roots);
+        self.playlists[idx].generation += 1;
+        self.lib_tracks.clear();
+        self.playlists[idx].store.remove_all();
+        if !paths.is_empty() {
+            self.spawn_loader(idx, paths);
+        }
+        self.dirty = true;
+    }
+
+    #[cfg(not(feature = "gtk4-modern"))]
+    fn apply_library_sorter_flat(&mut self, idx: usize) {
         let sorter = CustomSorter::new(|a, b| {
             let (Some(aa), Some(bb)) = (
                 a.downcast_ref::<TrackObject>(),
@@ -1286,30 +1753,6 @@ impl App {
             }
         });
         self.playlists[idx].sort_model.set_sorter(Some(&sorter));
-    }
-
-    /// (Re)scan library roots into the Library tab (on-demand indexing:
-    /// nothing is cached on disk beyond the roots themselves).
-    fn scan_library(&mut self) {
-        let Some(idx) = self.library_index() else {
-            return;
-        };
-        if self.playing_playlist_id == Some(LIBRARY_PLAYLIST_ID) {
-            self.playing_playlist_id = None;
-            self.set_playing_track(None, false);
-            self.mpris_index = None;
-            self.last_index = None;
-            if let Some(p) = &self.player {
-                p.stop();
-            }
-        }
-        let paths = collect_library_paths(&self.config.library_roots);
-        self.playlists[idx].generation += 1;
-        self.playlists[idx].store.remove_all();
-        if !paths.is_empty() {
-            self.spawn_loader(idx, paths);
-        }
-        self.dirty = true;
     }
 
     fn close_playlist_by_id(&mut self, id: u64) {
@@ -1419,6 +1862,27 @@ impl App {
             return;
         }
         let idx = self.active_idx();
+        if self
+            .playlists
+            .get(idx)
+            .is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID)
+        {
+            // Files added to the Library become roots (their folders).
+            let mut roots: Vec<String> = Vec::new();
+            for p in &expanded {
+                if let Some(parent) = p.parent() {
+                    roots.push(parent.to_string_lossy().into_owned());
+                }
+            }
+            let before = self.config.library_roots.clone();
+            self.config.library_roots =
+                dedupe_strings(&before.iter().cloned().chain(roots).collect::<Vec<String>>());
+            if self.config.library_roots != before {
+                self.scan_library();
+            }
+            self.dirty = true;
+            return;
+        }
         self.add_paths_to_playlist(idx, expanded);
     }
 
@@ -1578,6 +2042,40 @@ impl App {
         let Some(idx) = self.playlist_index_by_id(playlist_id) else {
             return;
         };
+        #[cfg(feature = "gtk4-modern")]
+        if playlist_id == LIBRARY_PLAYLIST_ID {
+            // Tree rows: headers toggle expansion, tracks play.
+            let Some(item) = self.playlists[idx].filter_model.item(filtered_position) else {
+                return;
+            };
+            let Some(row) = item.downcast::<gtk4::TreeListRow>().ok() else {
+                return;
+            };
+            let Some(node) = row.item().and_downcast::<LibraryNode>() else {
+                return;
+            };
+            match node.track() {
+                Some(obj) => {
+                    let Some(full_idx) = self.lib_tracks.iter().position(|t| t == &obj) else {
+                        return;
+                    };
+                    let items = self.store_queue_items(idx);
+                    self.notebook.set_current_page(Some(idx as u32));
+                    self.playing_playlist_id = Some(playlist_id);
+                    self.set_playing_track(Some(obj), true);
+                    if let Some(player) = &self.player {
+                        player.play_queue_items(items, full_idx);
+                    }
+                    self.last_index = None;
+                    self.mpris_index = None;
+                }
+                None => {
+                    let expanded = row.is_expanded();
+                    row.set_expanded(!expanded);
+                }
+            }
+            return;
+        }
         let Some(obj) = self.playlists[idx]
             .filter_model
             .item(filtered_position)
@@ -1619,10 +2117,14 @@ impl App {
                             .unwrap_or(0)
                             .min(items.len() - 1);
                         self.playing_playlist_id = Some(self.playlists[idx].id);
-                        let next_obj = self.playlists[idx]
-                            .sort_model
-                            .item(start as u32)
-                            .and_downcast::<TrackObject>();
+                        let next_obj = if self.playlists[idx].id == LIBRARY_PLAYLIST_ID {
+                            self.lib_tracks.get(start).cloned()
+                        } else {
+                            self.playlists[idx]
+                                .sort_model
+                                .item(start as u32)
+                                .and_downcast::<TrackObject>()
+                        };
                         self.set_playing_track(next_obj, true);
                         self.mpris_index = None;
                         player.play_queue_items(items, start);
@@ -1633,6 +2135,25 @@ impl App {
     }
 
     fn store_queue_items(&self, idx: usize) -> Vec<muktosur_audio::engine::QueueItem> {
+        if self.playlists[idx].id == LIBRARY_PLAYLIST_ID {
+            return self
+                .lib_tracks
+                .iter()
+                .map(|o| muktosur_audio::engine::QueueItem {
+                    path: PathBuf::from(o.path()),
+                    start: if o.cue_end() > 0 {
+                        Some(o.cue_start())
+                    } else {
+                        None
+                    },
+                    end: if o.cue_end() > 0 {
+                        Some(o.cue_end())
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+        }
         let model = &self.playlists[idx].sort_model;
         let mut out = Vec::new();
         for i in 0..model.n_items() {
@@ -1658,11 +2179,22 @@ impl App {
     fn selected_full_index(&self, idx: usize) -> Option<usize> {
         let pl = &self.playlists[idx];
         let pos = pl.selection.selected();
+        #[cfg(feature = "gtk4-modern")]
+        if pl.id == LIBRARY_PLAYLIST_ID {
+            let item = pl.filter_model.item(pos)?;
+            let row = item.downcast::<gtk4::TreeListRow>().ok()?;
+            let node = row.item()?.downcast::<LibraryNode>().ok()?;
+            let track = node.track()?;
+            return self.lib_tracks.iter().position(|t| t == &track);
+        }
         let obj = pl.filter_model.item(pos).and_downcast::<TrackObject>()?;
         Self::list_index_for_object(&pl.sort_model, &obj)
     }
 
     fn current_track_object(&self, full_index: usize) -> Option<TrackObject> {
+        if self.playing_playlist_id == Some(LIBRARY_PLAYLIST_ID) {
+            return self.lib_tracks.get(full_index).cloned();
+        }
         let idx = self.playing_playlist_idx()?;
         self.playlists[idx]
             .sort_model
@@ -1675,7 +2207,12 @@ impl App {
         let Some(pl) = self.playlists.get(idx) else {
             return String::new();
         };
-        let count = pl.store.n_items();
+        let is_library = pl.id == LIBRARY_PLAYLIST_ID;
+        let count = if is_library {
+            self.lib_tracks.len() as u32
+        } else {
+            pl.store.n_items()
+        };
         if let Some((cached_idx, cached_count, text)) = &self.summary_cache {
             if *cached_idx == idx && *cached_count == count {
                 return text.clone();
@@ -1683,6 +2220,21 @@ impl App {
         }
         let text = if count == 0 {
             "Empty playlist".to_string()
+        } else if is_library {
+            let total_secs: u64 = self
+                .lib_tracks
+                .iter()
+                .map(|t| {
+                    if t.sample_rate() > 0 {
+                        t.duration_frames() / t.sample_rate() as u64
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            let dur = format_time(total_secs, 1);
+            let noun = if count == 1 { "track" } else { "tracks" };
+            format!("{count} {noun} ({dur})")
         } else {
             let mut total_secs = 0u64;
             for i in 0..count {
@@ -1906,6 +2458,7 @@ impl App {
     fn tick(&mut self) {
         // Drain metadata loader messages (time-bounded to keep GTK responsive).
         let mut tracks_added = 0usize;
+        let mut lib_dirty = false;
         loop {
             if tracks_added >= 200 {
                 break;
@@ -1916,7 +2469,15 @@ impl App {
                     generation,
                     data,
                 }) => {
-                    if let Some(idx) = self.playlist_index_by_id(playlist_id) {
+                    if playlist_id == LIBRARY_PLAYLIST_ID {
+                        if let Some(idx) = self.library_index() {
+                            if self.playlists[idx].generation == generation {
+                                self.lib_tracks.push(TrackObject::new(&data));
+                                tracks_added += 1;
+                                lib_dirty = true;
+                            }
+                        }
+                    } else if let Some(idx) = self.playlist_index_by_id(playlist_id) {
                         if self.playlists[idx].generation == generation {
                             self.playlists[idx].store.append(&TrackObject::new(&data));
                             tracks_added += 1;
@@ -1925,7 +2486,22 @@ impl App {
                 }
                 Ok(LoadMsg::Done { playlist_id }) => {
                     self.dirty = true;
-                    if let Some((pid, start_idx)) = self.pending_autoplay {
+                    if playlist_id == LIBRARY_PLAYLIST_ID {
+                        self.rebuild_library_tree();
+                        if !self.startup_cued
+                            && self.library_index() == Some(self.active_idx())
+                            && !self.lib_tracks.is_empty()
+                        {
+                            self.playing_playlist_id = Some(LIBRARY_PLAYLIST_ID);
+                            self.set_playing_track(self.lib_tracks.first().cloned(), false);
+                            if let Some(p) = &self.player {
+                                let lidx = self.library_index().unwrap();
+                                let items = self.store_queue_items(lidx);
+                                p.load_queue_items(items, 0);
+                            }
+                            self.startup_cued = true;
+                        }
+                    } else if let Some((pid, start_idx)) = self.pending_autoplay {
                         if pid == playlist_id {
                             self.pending_autoplay = None;
                             if let Some(idx) = self.playlist_index_by_id(pid) {
@@ -1996,6 +2572,10 @@ impl App {
             }
         }
 
+        if lib_dirty {
+            self.rebuild_library_tree();
+        }
+
         if let Some(player) = self.player.clone() {
             let state = player.state();
             let pos = player.position_frames();
@@ -2025,6 +2605,17 @@ impl App {
                 self.volume_adj.set_value(pv);
                 self.sync_volume_widgets(pv);
                 self.dirty = true;
+            }
+            // Library tree: expand everything while searching so matches
+            // in collapsed albums/artists stay visible.
+            if let Some(lidx) = self.library_index() {
+                let want_expand = !self.search_query.borrow().is_empty();
+                if want_expand != self.lib_autoexpand {
+                    self.lib_autoexpand = want_expand;
+                    if let Some(tm) = &self.playlists[lidx].tree_model {
+                        tm.set_autoexpand(want_expand);
+                    }
+                }
             }
             // Sync shuffle/repeat widgets + MPRIS mirrors from engine state
             // (MPRIS clients may have changed them).
@@ -2314,6 +2905,57 @@ impl App {
 
     fn remove_selected(&mut self) {
         let idx = self.active_idx();
+        if self
+            .playlists
+            .get(idx)
+            .is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID)
+        {
+            // Remove from the library session list only; a rescan brings
+            // it back (roots are the source of truth, like playlist files).
+            let Some(full) = self.selected_full_index(idx) else {
+                return;
+            };
+            let was_playing = self.playing_playlist_id == Some(LIBRARY_PLAYLIST_ID);
+            let cur_idx = if was_playing {
+                self.player.as_ref().and_then(|p| p.current_index())
+            } else {
+                None
+            };
+            if full < self.lib_tracks.len() {
+                self.lib_tracks.remove(full);
+            }
+            self.rebuild_library_tree();
+            if was_playing {
+                if let Some(player) = self.player.clone() {
+                    let items = self.store_queue_items(idx);
+                    if items.is_empty() {
+                        player.stop();
+                        self.playing_playlist_id = None;
+                        self.set_playing_track(None, false);
+                        self.mpris_index = None;
+                        self.last_index = None;
+                    } else if cur_idx == Some(full) {
+                        player.stop();
+                        let next_idx = full.min(items.len() - 1);
+                        self.set_playing_track(self.lib_tracks.get(next_idx).cloned(), false);
+                        player.load_queue_items(items, next_idx);
+                        self.mpris_index = None;
+                        self.last_index = None;
+                    } else if let Some(c) = cur_idx {
+                        let new_c = if c > full { c - 1 } else { c };
+                        player.update_queue_items(items, new_c);
+                        if self.mpris_index == Some(c) {
+                            self.mpris_index = Some(new_c);
+                        }
+                        if self.last_index == Some(c) {
+                            self.last_index = Some(new_c);
+                        }
+                    }
+                }
+            }
+            self.dirty = true;
+            return;
+        }
         let Some(full) = self.selected_full_index(idx) else {
             return;
         };
@@ -2420,11 +3062,17 @@ fn export_playlist_dialog(rc: Rc<RefCell<App>>) {
     let save_path = move |path: PathBuf| {
         let app = rc.borrow();
         let idx = app.active_idx();
-        let model = &app.playlists[idx].sort_model;
         let mut entries = Vec::new();
-        for i in 0..model.n_items() {
-            if let Some(o) = model.item(i).and_downcast::<TrackObject>() {
+        if app.playlists[idx].id == LIBRARY_PLAYLIST_ID {
+            for o in &app.lib_tracks {
                 entries.push((PathBuf::from(o.path()), o.artist(), o.title()));
+            }
+        } else {
+            let model = &app.playlists[idx].sort_model;
+            for i in 0..model.n_items() {
+                if let Some(o) = model.item(i).and_downcast::<TrackObject>() {
+                    entries.push((PathBuf::from(o.path()), o.artist(), o.title()));
+                }
             }
         }
         let text = muktosur_audio::library::write_m3u8(&entries);
@@ -4031,6 +4679,8 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         startup_cued: false,
         tag_editor: None,
         summary_cache: None,
+        lib_tracks: Vec::new(),
+        lib_autoexpand: false,
         last_badge_kind: None,
     };
     state.sync_volume_widgets(config.volume_db);
@@ -4059,7 +4709,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
                 && pl.name == "Library"
                 && !app.config.library_roots.is_empty();
             let idx = if is_lib_placeholder {
-                app.add_playlist_with_id(&rc.clone(), pl.name.clone(), LIBRARY_PLAYLIST_ID)
+                app.add_library_playlist(&rc.clone(), pl.name.clone())
             } else {
                 app.add_playlist(&rc.clone(), pl.name.clone())
             };
@@ -4070,7 +4720,6 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         }
         app.sync_library_tab(&rc.clone());
         if app.library_index().is_some() {
-            app.apply_library_sorter();
             app.scan_library();
         }
         let active = app

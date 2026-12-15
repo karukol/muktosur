@@ -6,6 +6,9 @@ pub mod config;
 pub mod track_object;
 
 #[cfg(feature = "gui")]
+mod library_node;
+
+#[cfg(feature = "gui")]
 mod gui;
 
 #[cfg(feature = "gui")]
