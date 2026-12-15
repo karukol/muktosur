@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
-#[cfg(feature = "gtk4-modern")]
-use gtk4::{FileDialog, ListScrollFlags};
 use gtk4::{
     Adjustment, Application, ApplicationWindow, Box as GtkBox, Button, CheckButton, ColumnView,
     ColumnViewColumn, CustomFilter, CustomSorter, DropDown, Entry, EventControllerKey, FileFilter,
@@ -19,6 +17,8 @@ use gtk4::{
     SignalListItemFactory, SingleSelection, SizeGroup, SizeGroupMode, SortListModel, SpinButton,
     StringList, Window,
 };
+#[cfg(feature = "gtk4-modern")]
+use gtk4::{FileDialog, ListScrollFlags};
 use muktosur_audio::decode::{read_metadata, write_metadata, TagUpdate};
 use muktosur_audio::engine::{Player, PlayerConfig, PlayerState};
 use muktosur_audio::output::DualOutputFactory;
@@ -364,6 +364,13 @@ enum LoadMsg {
         generation: u64,
         data: Option<Vec<u8>>,
     },
+    /// Result of a background tag write (`write_metadata` on a worker
+    /// thread; lofty rewrites can take seconds on large files).
+    TagWritten {
+        path: String,
+        saved: Option<TagUpdate>,
+        error: Option<String>,
+    },
 }
 
 struct Playlist {
@@ -440,6 +447,20 @@ struct App {
     cover_pic: gtk4::Picture,
     cover_gen: u64,
     startup_cued: bool,
+    tag_editor: Option<TagEditorWidgets>,
+    /// `(playlist index, item count) -> summary`: item durations never
+    /// mutate in place, so count changes are sufficient cache invalidation.
+    summary_cache: Option<(usize, u32, String)>,
+    last_badge_kind: Option<StatusBadgeKind>,
+}
+
+/// Live widgets of the modal tag editor, kept so the tick can report the
+/// asynchronous write result back into the dialog.
+struct TagEditorWidgets {
+    window: Window,
+    status: Label,
+    save_btn: Button,
+    entries: Vec<Entry>,
 }
 
 fn is_audio_path(path: &Path) -> bool {
@@ -627,12 +648,14 @@ fn expand_cue_file(
                 artist: track
                     .artist
                     .clone()
+                    .or_else(|| cue_file.artist.clone())
                     .or_else(|| sheet.album_artist.clone())
                     .or_else(|| meta_artist.clone())
                     .unwrap_or_default(),
-                album: sheet
-                    .album_title
+                album: cue_file
+                    .title
                     .clone()
+                    .or_else(|| sheet.album_title.clone())
                     .or_else(|| meta_album.clone())
                     .unwrap_or_default(),
                 duration_frames: end.saturating_sub(start),
@@ -950,7 +973,12 @@ impl App {
         ] {
             let col = ColumnViewColumn::new(
                 Some(title),
-                Some(label_factory(prop, selection.clone(), cell_hit.clone(), dim)),
+                Some(label_factory(
+                    prop,
+                    selection.clone(),
+                    cell_hit.clone(),
+                    dim,
+                )),
             );
             if let Some(w) = fixed_w {
                 col.set_fixed_width(w);
@@ -1438,27 +1466,35 @@ impl App {
             .and_downcast::<TrackObject>()
     }
 
-    fn active_playlist_summary(&self) -> String {
+    fn active_playlist_summary(&mut self) -> String {
         let idx = self.active_idx();
         let Some(pl) = self.playlists.get(idx) else {
             return String::new();
         };
         let count = pl.store.n_items();
-        if count == 0 {
-            return "Empty playlist".to_string();
-        }
-        let mut total_secs = 0u64;
-        for i in 0..count {
-            if let Some(t) = pl.store.item(i).and_downcast::<TrackObject>() {
-                let r = t.sample_rate();
-                if r > 0 {
-                    total_secs += t.duration_frames() / r as u64;
-                }
+        if let Some((cached_idx, cached_count, text)) = &self.summary_cache {
+            if *cached_idx == idx && *cached_count == count {
+                return text.clone();
             }
         }
-        let dur = format_time(total_secs, 1);
-        let noun = if count == 1 { "track" } else { "tracks" };
-        format!("{count} {noun} ({dur})")
+        let text = if count == 0 {
+            "Empty playlist".to_string()
+        } else {
+            let mut total_secs = 0u64;
+            for i in 0..count {
+                if let Some(t) = pl.store.item(i).and_downcast::<TrackObject>() {
+                    let r = t.sample_rate();
+                    if r > 0 {
+                        total_secs += t.duration_frames() / r as u64;
+                    }
+                }
+            }
+            let dur = format_time(total_secs, 1);
+            let noun = if count == 1 { "track" } else { "tracks" };
+            format!("{count} {noun} ({dur})")
+        };
+        self.summary_cache = Some((idx, count, text.clone()));
+        text
     }
 
     fn sync_volume_widgets(&self, db: f64) {
@@ -1480,18 +1516,37 @@ impl App {
         }
     }
 
+    /// Apply a volume change everywhere (engine, MPRIS, widgets, config).
+    /// Used by the slider handler and by `toggle_mute`, whose `set_value`
+    /// fires the slider handler synchronously while a borrow is already
+    /// held — there the handler bails (see its `try_borrow_mut`) and this
+    /// call performs the update instead.
+    fn apply_volume(&mut self, db: f64) {
+        self.config.volume_db = db;
+        if let Some(p) = &self.player {
+            p.set_volume_db(db);
+        }
+        if let Some(m) = &self.mpris {
+            m.set_volume(db_to_gain_pub(db));
+        }
+        self.sync_volume_widgets(db);
+        self.dirty = true;
+    }
+
     fn toggle_mute(&mut self) {
         let cur = self.volume_adj.value();
         if cur <= -39.9 {
             let restore = self.pre_mute_volume_db.take().unwrap_or(0.0);
             self.volume_adj.set_value(restore);
+            self.apply_volume(restore);
         } else {
             self.pre_mute_volume_db = Some(cur);
             self.volume_adj.set_value(-40.0);
+            self.apply_volume(-40.0);
         }
     }
 
-    fn update_status_footer(&self, state: PlayerState, info: Option<StreamInfo>) {
+    fn update_status_footer(&mut self, state: PlayerState, info: Option<StreamInfo>) {
         let state_str = match state {
             PlayerState::Stopped => "Stopped",
             PlayerState::Playing => "Playing",
@@ -1532,11 +1587,12 @@ impl App {
             }
         } else if let Some(info) = info {
             let (badge_t, badge_k, device) = self.signal_path_details(info);
-            let effective_kind = if state == PlayerState::Paused && badge_k != StatusBadgeKind::Warning {
-                StatusBadgeKind::Idle
-            } else {
-                badge_k
-            };
+            let effective_kind =
+                if state == PlayerState::Paused && badge_k != StatusBadgeKind::Warning {
+                    StatusBadgeKind::Idle
+                } else {
+                    badge_k
+                };
             (
                 badge_t,
                 effective_kind,
@@ -1560,18 +1616,12 @@ impl App {
         if self.status_badge.text() != badge_text {
             self.status_badge.set_text(badge_text);
         }
-        for cls in [
-            "badge-bitperfect",
-            "badge-dsp",
-            "badge-warn",
-            "badge-err",
-            "badge-idle",
-        ] {
-            if cls == badge_kind.css_class() {
-                self.status_badge.add_css_class(cls);
-            } else {
-                self.status_badge.remove_css_class(cls);
+        if self.last_badge_kind != Some(badge_kind) {
+            if let Some(prev) = self.last_badge_kind {
+                self.status_badge.remove_css_class(prev.css_class());
             }
+            self.status_badge.add_css_class(badge_kind.css_class());
+            self.last_badge_kind = Some(badge_kind);
         }
         if self.status_state_label.text() != state_text.as_str() {
             self.status_state_label.set_text(&state_text);
@@ -1606,9 +1656,7 @@ impl App {
             match backend {
                 Some("PipeWire") if self.config.exclusive => "PipeWire (fallback)".to_string(),
                 Some("PipeWire") => "PipeWire".to_string(),
-                Some("PulseAudio") if self.config.exclusive => {
-                    "PulseAudio (fallback)".to_string()
-                }
+                Some("PulseAudio") if self.config.exclusive => "PulseAudio (fallback)".to_string(),
                 Some(b) => b.to_string(),
                 None => "shared".to_string(),
             }
@@ -1697,6 +1745,9 @@ impl App {
                         }
                     }
                 }
+                Ok(LoadMsg::TagWritten { path, saved, error }) => {
+                    self.on_tag_written(&path, saved, error);
+                }
                 Ok(LoadMsg::Cover { generation, data }) => {
                     if generation == self.cover_gen {
                         match data {
@@ -1742,6 +1793,18 @@ impl App {
             };
             if self.play_btn.icon_name().as_deref() != Some(want_icon) {
                 self.play_btn.set_icon_name(want_icon);
+            }
+
+            // Reflect externally-set volume (MPRIS SetVolume writes the
+            // engine directly) in config + slider. `set_value` here is
+            // safe: the tick holds the borrow, so the slider handler
+            // bails via `try_borrow_mut` and we update state ourselves.
+            let pv = player.volume_db();
+            if pv.is_finite() && (pv - self.config.volume_db).abs() > 0.05 {
+                self.config.volume_db = pv;
+                self.volume_adj.set_value(pv);
+                self.sync_volume_widgets(pv);
+                self.dirty = true;
             }
 
             let track_obj = cur_idx.and_then(|i| self.current_track_object(i));
@@ -1849,6 +1912,65 @@ impl App {
         if self.dirty && self.last_save.elapsed() >= Duration::from_secs(1) {
             self.save_config();
         }
+    }
+
+    /// Handle completion of a background tag write: refresh playlist rows
+    /// (and force an MPRIS metadata resend if the playing track changed),
+    /// or report the error back into the still-open dialog.
+    fn on_tag_written(&mut self, path_str: &str, saved: Option<TagUpdate>, error: Option<String>) {
+        let Some(ed) = self.tag_editor.take() else {
+            return;
+        };
+        if let Some(e) = error {
+            ed.status.set_text(&format!("Failed to write tags: {e}"));
+            ed.save_btn.set_sensitive(true);
+            for entry in &ed.entries {
+                entry.set_sensitive(true);
+            }
+            self.tag_editor = Some(ed);
+            return;
+        }
+        let update = saved.unwrap_or_default();
+        let path = PathBuf::from(path_str);
+        let new_title = update.title.unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        let new_artist = update.artist.unwrap_or_default();
+        let new_album = update.album.unwrap_or_default();
+        let playing_matches = self
+            .playing_track
+            .as_ref()
+            .is_some_and(|p| p.path() == path_str);
+        for pl in &self.playlists {
+            let n = pl.store.n_items();
+            for i in 0..n {
+                if let Some(obj) = pl.store.item(i).and_downcast::<TrackObject>() {
+                    if obj.path() == path_str && obj.cue_start() == 0 && obj.cue_end() == 0 {
+                        obj.set_title(new_title.clone());
+                        obj.set_artist(new_artist.clone());
+                        obj.set_album(new_album.clone());
+                        pl.store.items_changed(i, 1, 1);
+                        if playing_matches {
+                            self.np_title_label.set_text(&new_title);
+                            let np_artist = [new_artist.as_str(), new_album.as_str()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" \u{2022} ");
+                            self.np_artist_label.set_text(&np_artist);
+                        }
+                    }
+                }
+            }
+            pl.filter.changed(FilterChange::Different);
+        }
+        if playing_matches {
+            // Force the tick to resend MPRIS metadata for the edited track.
+            self.mpris_index = None;
+        }
+        ed.window.close();
     }
 
     fn select_current_row(&mut self, full_index: usize) {
@@ -2227,8 +2349,40 @@ fn eq_kind_uses_gain(kind: EqBandKind) -> bool {
     !matches!(kind, EqBandKind::LowPass | EqBandKind::HighPass)
 }
 
+const MAX_EQ_BANDS: usize = 64;
+
+fn sanitize_eq_band(b: &EqBand) -> EqBand {
+    EqBand {
+        kind: b.kind,
+        freq_hz: if b.freq_hz.is_finite() {
+            b.freq_hz.clamp(10.0, 24_000.0)
+        } else {
+            1000.0
+        },
+        q: if b.q.is_finite() {
+            b.q.clamp(0.1, 20.0)
+        } else {
+            std::f64::consts::FRAC_1_SQRT_2
+        },
+        gain_db: if b.gain_db.is_finite() {
+            b.gain_db.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        },
+    }
+}
+
+fn sanitize_eq_bands(bands: &[EqBand]) -> Vec<EqBand> {
+    bands
+        .iter()
+        .map(sanitize_eq_band)
+        .take(MAX_EQ_BANDS)
+        .collect()
+}
+
 #[derive(Clone)]
 struct EqEditor {
+    app: Rc<RefCell<App>>,
     rows_box: glib::WeakRef<GtkBox>,
     bands: Rc<RefCell<Vec<EqBand>>>,
     preset_dropdown: DropDown,
@@ -2242,6 +2396,17 @@ struct EqEditor {
 }
 
 impl EqEditor {
+    /// Push current (sanitized) bands to the live player for preview.
+    /// Cancel restores the persisted bands (see settings close handler).
+    fn preview(&self) {
+        let bands = sanitize_eq_bands(&self.bands.borrow());
+        if let Ok(app) = self.app.try_borrow() {
+            if let Some(p) = &app.player {
+                p.set_eq(bands);
+            }
+        }
+    }
+
     fn sync_preset_dropdown(&self) {
         let idx = eq_preset_index(&self.bands.borrow());
         self.updating.set(true);
@@ -2264,6 +2429,21 @@ impl EqEditor {
             return;
         };
         while let Some(child) = rows_box.first_child() {
+            // Detach descendants from the column SizeGroups, which hold
+            // strong widget refs and would leak every rebuilt row.
+            let mut stack = vec![child.clone()];
+            while let Some(w) = stack.pop() {
+                self.col_kind.remove_widget(&w);
+                self.col_freq.remove_widget(&w);
+                self.col_q.remove_widget(&w);
+                self.col_gain.remove_widget(&w);
+                self.col_remove.remove_widget(&w);
+                let mut c = w.first_child();
+                while let Some(cc) = c {
+                    stack.push(cc.clone());
+                    c = cc.next_sibling();
+                }
+            }
             rows_box.remove(&child);
         }
         let snapshot = self.bands.borrow().clone();
@@ -2313,7 +2493,8 @@ impl EqEditor {
 
             let gain_box = GtkBox::new(Orientation::Horizontal, 6);
             gain_box.set_hexpand(true);
-            let gain_adj = Adjustment::new(band.gain_db.clamp(-24.0, 24.0), -24.0, 24.0, 0.5, 2.0, 0.0);
+            let gain_adj =
+                Adjustment::new(band.gain_db.clamp(-24.0, 24.0), -24.0, 24.0, 0.5, 2.0, 0.0);
             let gain_scale = Scale::new(Orientation::Horizontal, Some(&gain_adj));
             gain_scale.set_draw_value(false);
             gain_scale.set_hexpand(true);
@@ -2354,6 +2535,7 @@ impl EqEditor {
                     if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
                         b.kind = kind;
                     }
+                    ed.preview();
                     ed.sync_preset_dropdown();
                 });
             }
@@ -2363,6 +2545,7 @@ impl EqEditor {
                     if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
                         b.freq_hz = sb.value();
                     }
+                    ed.preview();
                     ed.sync_preset_dropdown();
                 });
             }
@@ -2372,6 +2555,7 @@ impl EqEditor {
                     if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
                         b.q = sb.value();
                     }
+                    ed.preview();
                     ed.sync_preset_dropdown();
                 });
             }
@@ -2381,6 +2565,7 @@ impl EqEditor {
                     if let Some(b) = ed.bands.borrow_mut().get_mut(idx) {
                         b.gain_db = adj.value();
                     }
+                    ed.preview();
                     ed.sync_preset_dropdown();
                 });
             }
@@ -2393,6 +2578,7 @@ impl EqEditor {
                             bands.remove(idx);
                         }
                     }
+                    ed.preview();
                     ed.sync_preset_dropdown();
                     ed.rebuild();
                 });
@@ -2458,7 +2644,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         Some(_) => 2,
     });
 
-    let eq_bands_current = Rc::new(RefCell::new(cfg.eq_bands.clone()));
+    let eq_bands_current = Rc::new(RefCell::new(sanitize_eq_bands(&cfg.eq_bands)));
     let eq_updating = Rc::new(Cell::new(false));
     let eq_model = StringList::new(&[
         "Flat",
@@ -2488,6 +2674,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     let col_remove = SizeGroup::new(SizeGroupMode::Horizontal);
 
     let eq_editor = EqEditor {
+        app: rc.clone(),
         rows_box: eq_rows_box.downgrade(),
         bands: eq_bands_current.clone(),
         preset_dropdown: eq_dropdown.clone(),
@@ -2510,6 +2697,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             let idx = dd.selected();
             if idx < 4 {
                 *ed.bands.borrow_mut() = eq_preset(idx);
+                ed.preview();
                 ed.rebuild();
             }
         });
@@ -2528,9 +2716,21 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             let load_path = move |path: PathBuf| match std::fs::read_to_string(&path) {
                 Ok(text) => match muktosur_core::dsp::parse_autoeq(&text) {
                     Ok(bands) => {
-                        *ed2.bands.borrow_mut() = bands;
+                        let note = if bands.len() > MAX_EQ_BANDS {
+                            Some(format!(
+                                "Import contained {} bands; using the first {MAX_EQ_BANDS}.",
+                                bands.len()
+                            ))
+                        } else {
+                            None
+                        };
+                        *ed2.bands.borrow_mut() = sanitize_eq_bands(&bands);
+                        ed2.preview();
                         ed2.sync_preset_dropdown();
                         ed2.rebuild();
+                        if let Some(note) = note {
+                            ed2.status_label.set_text(&note);
+                        }
                     }
                     Err(e) => {
                         eprintln!("muktosur: AutoEq import: {e}");
@@ -2575,9 +2775,15 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     {
         let ed = eq_editor.clone();
         add_band_btn.connect_clicked(move |_| {
+            if ed.bands.borrow().len() >= MAX_EQ_BANDS {
+                ed.status_label
+                    .set_text(&format!("Maximum {MAX_EQ_BANDS} bands"));
+                return;
+            }
             ed.bands
                 .borrow_mut()
                 .push(EqBand::peaking(1000.0, 1.0, 0.0));
+            ed.preview();
             ed.sync_preset_dropdown();
             ed.rebuild();
         });
@@ -2587,6 +2793,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         let ed = eq_editor.clone();
         clear_eq_btn.connect_clicked(move |_| {
             ed.bands.borrow_mut().clear();
+            ed.preview();
             ed.sync_preset_dropdown();
             ed.rebuild();
         });
@@ -2704,6 +2911,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
 
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
+    let eq_applied = Rc::new(Cell::new(false));
     let cancel_btn = Button::with_label("Cancel");
     let apply_btn = Button::with_label("Apply");
     apply_btn.add_css_class("suggested-action");
@@ -2714,6 +2922,22 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     {
         let w = window.clone();
         cancel_btn.connect_clicked(move |_| w.close());
+    }
+    {
+        // Live EQ preview must not leak into the player on Cancel/Escape:
+        // restore the persisted bands unless Apply happened.
+        let rc3 = rc.clone();
+        let applied = eq_applied.clone();
+        window.connect_close_request(move |_| {
+            if !applied.get() {
+                if let Ok(app) = rc3.try_borrow() {
+                    if let Some(p) = &app.player {
+                        p.set_eq(app.config.eq_bands.clone());
+                    }
+                }
+            }
+            Propagation::Proceed
+        });
     }
     {
         let w = window.clone();
@@ -2730,7 +2954,9 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     {
         let rc2 = rc.clone();
         let window2 = window.clone();
+        let eq_applied2 = eq_applied.clone();
         apply_btn.connect_clicked(move |_| {
+            eq_applied2.set(true);
             let mode = match rg_dropdown.selected() {
                 1 => ReplayGainMode::Track,
                 2 => ReplayGainMode::Album,
@@ -2768,7 +2994,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
                 _ => None,
             };
             app.config.crossfeed = cf_cfg;
-            app.config.eq_bands = eq_bands_current.borrow().clone();
+            app.config.eq_bands = sanitize_eq_bands(&eq_bands_current.borrow());
             if needs_recreate {
                 app.hot_swap_player();
             } else if let Some(p) = &app.player {
@@ -2886,6 +3112,75 @@ fn open_rename_playlist_dialog(rc: Rc<RefCell<App>>) {
     window.present();
 }
 
+/// Confirmation before clearing a playlist (it also stops playback when
+/// the cleared playlist is the playing one, and persists within ~1 s).
+fn confirm_clear_playlist(rc: Rc<RefCell<App>>) {
+    let (main_window, count, name) = {
+        let app = rc.borrow();
+        let idx = app.active_idx();
+        let pl = app.playlists.get(idx);
+        (
+            app.window.clone(),
+            pl.map(|p| p.store.n_items()).unwrap_or(0),
+            pl.map(|p| p.tab_label.text().to_string())
+                .unwrap_or_default(),
+        )
+    };
+    if count == 0 {
+        return;
+    }
+    let window = Window::builder()
+        .title("Clear Playlist")
+        .transient_for(&main_window)
+        .modal(true)
+        .default_width(360)
+        .build();
+    let label = Label::new(Some(&format!(
+        "Remove all {count} tracks from \u{201c}{name}\u{201d}?\n\nThis cannot be undone."
+    )));
+    label.set_wrap(true);
+    label.set_xalign(0.0);
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(14);
+    vbox.set_margin_bottom(14);
+    vbox.set_margin_start(14);
+    vbox.set_margin_end(14);
+    vbox.append(&label);
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let clear_btn = Button::with_label("Clear Playlist");
+    clear_btn.add_css_class("destructive-action");
+    buttons.append(&cancel_btn);
+    buttons.append(&clear_btn);
+    vbox.append(&buttons);
+    {
+        let w = window.clone();
+        cancel_btn.connect_clicked(move |_| w.close());
+    }
+    {
+        let w = window.clone();
+        clear_btn.connect_clicked(move |_| {
+            rc.borrow_mut().clear_active_playlist();
+            w.close();
+        });
+    }
+    {
+        let w = window.clone();
+        let key_ctl = EventControllerKey::new();
+        key_ctl.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk4::gdk::Key::Escape {
+                w.close();
+                return Propagation::Stop;
+            }
+            Propagation::Proceed
+        });
+        window.add_controller(key_ctl);
+    }
+    window.set_child(Some(&vbox));
+    window.present();
+}
+
 fn open_tag_editor(rc: Rc<RefCell<App>>) {
     let selected = {
         let app = rc.borrow();
@@ -2900,6 +3195,18 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
     let main_window = rc.borrow().window.clone();
     let path = PathBuf::from(track.path());
     let is_cue = track.cue_start() > 0 || track.cue_end() > 0;
+    let is_playing_now = {
+        let app = rc.borrow();
+        matches!(
+            app.player.as_ref().map(|p| p.state()),
+            Some(PlayerState::Playing | PlayerState::Seeking)
+        ) && app
+            .player
+            .as_ref()
+            .and_then(|p| p.current_index())
+            .and_then(|i| app.current_track_object(i))
+            .is_some_and(|t| t.path() == track.path())
+    };
 
     let window = Window::builder()
         .title("Edit Track Tags")
@@ -2922,7 +3229,11 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
     status_label.set_wrap(true);
     status_label.add_css_class("dim-label");
     if is_cue {
-        status_label.set_text("CUE virtual track: saving updates the underlying audio file tags.");
+        status_label.set_text(
+            "CUE segment: tags belong to the whole audio file and cannot be              edited per-segment here. Edit the file's own row instead.",
+        );
+    } else if is_playing_now {
+        status_label.set_text("This file is currently playing. Stop playback to edit its tags.");
     }
 
     let tag_sg = SizeGroup::new(SizeGroupMode::Horizontal);
@@ -2959,6 +3270,12 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
     buttons.append(&cancel_btn);
     buttons.append(&save_btn);
     vbox.append(&buttons);
+    if is_cue || is_playing_now {
+        save_btn.set_sensitive(false);
+        for e in [&title_entry, &artist_entry, &album_entry] {
+            e.set_sensitive(false);
+        }
+    }
 
     for e in [&title_entry, &artist_entry, &album_entry] {
         let sb = save_btn.clone();
@@ -2983,13 +3300,30 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
     }
     {
         let rc2 = rc.clone();
-        let w = window.clone();
         let te = title_entry.clone();
         let ae = artist_entry.clone();
         let ale = album_entry.clone();
         let sl = status_label.clone();
+        let sb = save_btn.clone();
         let path_str = track.path();
         save_btn.connect_clicked(move |_| {
+            // Re-check: playback may have started while the dialog was open.
+            let playing_now = {
+                let app = rc2.borrow();
+                matches!(
+                    app.player.as_ref().map(|p| p.state()),
+                    Some(PlayerState::Playing | PlayerState::Seeking)
+                ) && app
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.current_index())
+                    .and_then(|i| app.current_track_object(i))
+                    .is_some_and(|t| t.path() == path_str.as_str())
+            };
+            if playing_now {
+                sl.set_text("This file is currently playing. Stop playback to edit its tags.");
+                return;
+            }
             let opt = |s: gtk4::glib::GString| -> Option<String> {
                 let t = s.trim().to_string();
                 if t.is_empty() {
@@ -3003,44 +3337,46 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
                 artist: opt(ae.text()),
                 album: opt(ale.text()),
             };
-            if let Err(e) = write_metadata(&path, &update) {
-                sl.set_text(&format!("Failed to write tags: {e}"));
-                return;
-            }
-            let new_title = update.title.unwrap_or_else(|| {
-                path.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+            // Lofty rewrites can take seconds on large files: write on a
+            // worker thread and let the tick report the result back.
+            sb.set_sensitive(false);
+            te.set_sensitive(false);
+            ae.set_sensitive(false);
+            ale.set_sensitive(false);
+            sl.set_text("Writing tags\u{2026}");
+            let tx = rc2.borrow().load_tx.clone();
+            let path_clone = path.clone();
+            std::thread::spawn(move || {
+                let (saved, error) = match write_metadata(&path_clone, &update) {
+                    Ok(()) => (Some(update), None),
+                    Err(e) => (None, Some(e.to_string())),
+                };
+                let _ = tx.send(LoadMsg::TagWritten {
+                    path: path_clone.to_string_lossy().into_owned(),
+                    saved,
+                    error,
+                });
             });
-            let new_artist = update.artist.unwrap_or_default();
-            let new_album = update.album.unwrap_or_default();
-            let app = rc2.borrow();
-            let playing_ref = app.playing_track.clone();
-            for pl in &app.playlists {
-                let n = pl.store.n_items();
-                for i in 0..n {
-                    if let Some(obj) = pl.store.item(i).and_downcast::<TrackObject>() {
-                        if obj.path() == path_str && obj.cue_start() == 0 && obj.cue_end() == 0 {
-                            obj.set_title(new_title.clone());
-                            obj.set_artist(new_artist.clone());
-                            obj.set_album(new_album.clone());
-                            pl.store.items_changed(i, 1, 1);
-                            if playing_ref.as_ref().is_some_and(|p| p == &obj) {
-                                app.np_title_label.set_text(&new_title);
-                                let np_artist = [new_artist.as_str(), new_album.as_str()]
-                                    .into_iter()
-                                    .filter(|s| !s.is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join(" • ");
-                                app.np_artist_label.set_text(&np_artist);
-                            }
-                        }
-                    }
-                }
-                pl.filter.changed(FilterChange::Different);
+        });
+    }
+
+    {
+        let rc2 = rc.clone();
+        window.connect_close_request(move |_| {
+            if let Ok(mut app) = rc2.try_borrow_mut() {
+                app.tag_editor = None;
             }
-            drop(app);
-            w.close();
+            Propagation::Proceed
+        });
+        rc.borrow_mut().tag_editor = Some(TagEditorWidgets {
+            window: window.clone(),
+            status: status_label.clone(),
+            save_btn: save_btn.clone(),
+            entries: vec![
+                title_entry.clone(),
+                artist_entry.clone(),
+                album_entry.clone(),
+            ],
         });
     }
 
@@ -3305,8 +3641,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     window.set_child(Some(&vbox));
 
     let player = make_player(&config);
-    let player_ref =
-        std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::downgrade(&player)));
+    let player_ref = std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::downgrade(&player)));
     let mpris = MprisHandle::spawn(player_ref.clone());
 
     let (load_tx, load_rx) = std::sync::mpsc::channel();
@@ -3350,6 +3685,9 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         cover_pic: cover_pic.clone(),
         cover_gen: 0,
         startup_cued: false,
+        tag_editor: None,
+        summary_cache: None,
+        last_badge_kind: None,
     };
     state.sync_volume_widgets(config.volume_db);
     let rc = Rc::new(RefCell::new(state));
@@ -3358,10 +3696,14 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     {
         let mut app = rc.borrow_mut();
         let saved = if config.playlists.is_empty() {
-            vec![PlaylistData {
+            // Keep config as the source of truth: register the synthetic
+            // playlist there too, or tracks added this session would not
+            // persist.
+            app.config.playlists.push(PlaylistData {
                 name: "Playlist 1".to_string(),
                 paths: Vec::new(),
-            }]
+            });
+            app.config.playlists.clone()
         } else {
             config.playlists.clone()
         };
@@ -3460,7 +3802,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
             let rc2 = rc.clone();
             add_win_action(
                 "clear-playlist",
-                Box::new(move || rc2.borrow_mut().clear_active_playlist()),
+                Box::new(move || confirm_clear_playlist(rc2.clone())),
             );
         }
         {
@@ -3555,20 +3897,18 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     {
         let rc2 = rc.clone();
         volume_adj.connect_value_changed(move |adj| {
-            let mut app = rc2.borrow_mut();
+            // `set_value` from toggle_mute / Settings Apply fires this
+            // synchronously while a `borrow_mut` is already live; a plain
+            // `borrow_mut` here panics (and aborts across the callback).
+            // Bail out — those callers apply the volume themselves.
+            let Ok(mut app) = rc2.try_borrow_mut() else {
+                return;
+            };
             if app.applying_volume {
                 return;
             }
             let db = adj.value();
-            app.config.volume_db = db;
-            if let Some(p) = &app.player {
-                p.set_volume_db(db);
-            }
-            if let Some(m) = &app.mpris {
-                m.set_volume(db_to_gain_pub(db));
-            }
-            app.sync_volume_widgets(db);
-            app.dirty = true;
+            app.apply_volume(db);
         });
     }
     {

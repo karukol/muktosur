@@ -20,6 +20,11 @@ pub mod cue {
     #[derive(Debug, Clone, PartialEq)]
     pub struct CueFile {
         pub file: String,
+        /// `TITLE` between this `FILE` and its first `TRACK` (file-level
+        /// album title for this file's tracks).
+        pub title: Option<String>,
+        /// `PERFORMER` between this `FILE` and its first `TRACK`.
+        pub artist: Option<String>,
         pub tracks: Vec<CueTrack>,
         /// Trailing pregap (`INDEX 00`) belonging to the first track of the
         /// following `FILE` in multi-file EAC CUE sheets.
@@ -47,7 +52,11 @@ pub mod cue {
         let mm: u64 = parts.next()?.parse().ok()?;
         let ss: u64 = parts.next()?.parse().ok()?;
         let ff: u64 = parts.next().unwrap_or("0").parse().ok()?;
-        Some(((mm * 60) + ss) * 75 + ff)
+        // Checked arithmetic: absurd minute counts must not overflow.
+        mm.checked_mul(60)?
+            .checked_add(ss)?
+            .checked_mul(75)?
+            .checked_add(ff)
     }
 
     pub fn parse_cue(text: &str) -> Result<CueSheet, String> {
@@ -69,8 +78,14 @@ pub mod cue {
                     // INDEX 00 (no INDEX 01), its audio up to INDEX 00 closes
                     // the previous file and the track's metadata/INDEX 01 lives
                     // in this next FILE.
-                    if let Some(prev_file) = sheet.files.last_mut() {
-                        if !last_has_index01 {
+                    let should_carry = !last_has_index01
+                        && sheet.files.last().is_some_and(|f| {
+                            f.tracks
+                                .last()
+                                .is_some_and(|t| t.pregap_cd_frames.is_some())
+                        });
+                    if should_carry {
+                        if let Some(prev_file) = sheet.files.last_mut() {
                             if let Some(mut pending) = prev_file.tracks.pop() {
                                 if let Some(pregap) = pending.pregap_cd_frames.take() {
                                     prev_file.trailing_pregap_cd_frames = Some(pregap);
@@ -93,6 +108,8 @@ pub mod cue {
                     };
                     sheet.files.push(CueFile {
                         file: name,
+                        title: None,
+                        artist: None,
                         tracks: Vec::new(),
                         trailing_pregap_cd_frames: None,
                     });
@@ -112,6 +129,12 @@ pub mod cue {
                                 track.artist = Some(value);
                             }
                         }
+                    } else if let Some(file) = sheet.files.last_mut() {
+                        if is_title {
+                            file.title = Some(value);
+                        } else {
+                            file.artist = Some(value);
+                        }
                     } else if is_title {
                         sheet.album_title = Some(value);
                     } else {
@@ -127,12 +150,17 @@ pub mod cue {
                     if sheet.files.is_empty() {
                         sheet.files.push(CueFile {
                             file: String::new(),
+                            title: None,
+                            artist: None,
                             tracks: Vec::new(),
                             trailing_pregap_cd_frames: None,
                         });
                     }
+                    // A carried track keeps its metadata across the FILE
+                    // boundary even if this sheet renumbers it: position
+                    // across files is authoritative, not the number.
                     let mut track = match carried_track.take() {
-                        Some(c) if c.number == number => c,
+                        Some(c) => c,
                         _ => CueTrack {
                             number,
                             title: None,
@@ -176,6 +204,15 @@ pub mod cue {
             }
         }
 
+        // A pregap after the track start is invalid; drop it rather than
+        // overlapping the previous track into this one.
+        for file in &mut sheet.files {
+            for track in &mut file.tracks {
+                if matches!(track.pregap_cd_frames, Some(p) if p > track.start_cd_frames) {
+                    track.pregap_cd_frames = None;
+                }
+            }
+        }
         if sheet.files.iter().all(|f| f.tracks.is_empty()) {
             return Err("no tracks in CUE sheet".to_string());
         }

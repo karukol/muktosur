@@ -11,7 +11,7 @@ name = "muktosur"
 path = "src/main.rs"
 
 [features]
-default = ["gtk4-modern", "pipewire"]
+default = ["gui", "gtk4-modern", "pipewire"]
 # Modern GTK 4.14 APIs and PipeWire 0.3.49+ requested() hint.
 # Disable (`--no-default-features --features gui[,pipewire]`) for Debian 12 / Ubuntu 22.04.
 gtk4-modern = ["gtk4/v4_14", "muktosur-audio/pipewire-0_3_49"]

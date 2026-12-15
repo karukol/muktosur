@@ -91,6 +91,7 @@ pub struct PipeWireOutput {
     format: SampleFormat,
     stride: usize,
     frames: AtomicU64,
+    consumed: Arc<AtomicU64>,
     scratch: Vec<u8>,
     stream_dead: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -104,6 +105,14 @@ impl PipeWireOutput {
     pub fn open_target(target: Option<&str>, info: StreamInfo) -> Result<Self> {
         PW_INIT.call_once(pw::init);
         let channels = info.channels.max(1);
+        // No channel-position mapping for exotic layouts (3-5, 7, >8 ch):
+        // fail here so the factory falls back to Pulse instead of sending
+        // zeroed positions the server may reject or mis-route.
+        if default_channel_positions(channels).is_none() {
+            return Err(boxed(format!(
+                "PipeWire output: unsupported channel layout ({channels} ch)"
+            )));
+        }
         let rate = info.sample_rate.max(8_000);
         let (format, bits, pw_fmt) = core_format_for(info.bits_per_sample);
         let stride = channels as usize * format.bytes_per_sample();
@@ -112,9 +121,12 @@ impl PipeWireOutput {
         let ring_frames = (rate as usize / 4).max(4096);
         let (producer, consumer) = rtrb::RingBuffer::<u8>::new(ring_frames * stride);
         let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCmd>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::sync_channel::<std::result::Result<(), String>>(1);
         let stream_dead = Arc::new(AtomicBool::new(false));
         let last_error = Arc::new(Mutex::new(None));
+        let consumed = Arc::new(AtomicU64::new(0));
+        let consumed_worker = Arc::clone(&consumed);
         let dead_worker = Arc::clone(&stream_dead);
         let err_worker = Arc::clone(&last_error);
         let target_owned = target.filter(|s| !s.is_empty()).map(str::to_string);
@@ -133,6 +145,7 @@ impl PipeWireOutput {
                     ready_tx,
                     dead_worker,
                     err_worker,
+                    consumed_worker,
                 );
             })
             .map_err(|e| boxed(format!("spawn pipewire thread: {e}")))?;
@@ -148,21 +161,34 @@ impl PipeWireOutput {
                 format,
                 stride,
                 frames: AtomicU64::new(0),
+                consumed,
                 scratch: Vec::new(),
                 stream_dead,
                 last_error,
             }),
             Ok(Err(e)) => {
                 let _ = cmd_tx.send(PwCmd::Quit);
-                let _ = handle.join();
+                stream_dead.store(true, Ordering::Release);
+                drop(handle); // detach: never block unbounded on a wedged worker
                 Err(boxed(e))
             }
             Err(_) => {
+                // The 3 s timeout must not be defeated by joining a thread
+                // stuck before it ever attaches the command channel (the
+                // buffered Quit would never be consumed). Detach instead:
+                // dropping `cmd_tx` closes the channel and the worker exits
+                // once it reaches its loop.
                 let _ = cmd_tx.send(PwCmd::Quit);
-                let _ = handle.join();
+                stream_dead.store(true, Ordering::Release);
+                drop(handle);
                 Err(boxed("timed out connecting to PipeWire daemon"))
             }
         }
+    }
+
+    /// Frames actually copied out of the ring by the process callback.
+    pub fn frames_consumed(&self) -> u64 {
+        self.consumed.load(Ordering::SeqCst)
     }
 
     fn worker_error(&self, fallback: &str) -> String {
@@ -186,8 +212,17 @@ impl Output for PipeWireOutput {
 
         let mut offset = 0usize;
         let deadline = Instant::now() + Duration::from_secs(5);
+        // On error exits, credit the frames already pushed to the ring so
+        // the engine retries only the unwritten tail after a reopen.
+        macro_rules! partial {
+            () => {
+                self.frames
+                    .fetch_add((offset / self.stride) as u64, Ordering::SeqCst)
+            };
+        }
         while offset < packed {
             if self.stream_dead.load(Ordering::Acquire) {
+                partial!();
                 return Err(boxed(self.worker_error("PipeWire stream disconnected")));
             }
             // Write only whole frames so the ring consumer stays frame-aligned.
@@ -205,6 +240,7 @@ impl Output for PipeWireOutput {
                 }
             }
             if Instant::now() >= deadline {
+                partial!();
                 return Err(boxed("timed out waiting for PipeWire ring space"));
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -249,7 +285,10 @@ impl Drop for PipeWireOutput {
             let _ = tx.send(cmd);
         }
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            // Detach rather than join unboundedly: Drop must never hang
+            // engine shutdown behind a wedged PipeWire worker. The worker
+            // owns its ring consumer and exits on Quit/channel-close.
+            drop(handle);
         }
     }
 }
@@ -267,6 +306,7 @@ struct StreamUserData {
     ready_tx: Option<std::sync::mpsc::SyncSender<std::result::Result<(), String>>>,
     stream_dead: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    consumed: Arc<AtomicU64>,
 }
 
 fn record_error(slot: &Arc<Mutex<Option<String>>>, dead: &Arc<AtomicBool>, msg: String) {
@@ -290,6 +330,7 @@ fn pw_thread(
     ready_tx: std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
     stream_dead: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    consumed: Arc<AtomicU64>,
 ) {
     let mainloop = match MainLoopRc::new(None) {
         Ok(m) => m,
@@ -355,6 +396,7 @@ fn pw_thread(
         ready_tx: Some(ready_tx),
         stream_dead: Arc::clone(&stream_dead),
         last_error: Arc::clone(&last_error),
+        consumed,
     }));
 
     let _core_listener = core
@@ -468,6 +510,7 @@ fn pw_thread(
                         slice[..first].copy_from_slice(a);
                         slice[first..copy_bytes].copy_from_slice(b);
                         chunk.commit_all();
+                        ud.consumed.fetch_add(copy_frames as u64, Ordering::Relaxed);
                         (copy_bytes, false)
                     } else {
                         (0, false)
@@ -569,7 +612,11 @@ fn pw_thread(
             PwCmd::Drain => {
                 let mut ud = st.borrow_mut();
                 ud.draining = true;
-                let quit_now = !ud.is_streaming || !ud.started_audio;
+                // Queued-but-not-yet-processed audio must drain even if the
+                // stream has not started consuming yet (short/paused tails);
+                // only quit immediately when the ring is actually empty.
+                let has_audio = ud.consumer.slots() >= ud.stride;
+                let quit_now = !has_audio && (!ud.is_streaming || !ud.started_audio);
                 let flush_now = !quit_now && ud.consumer.slots() < ud.stride && !ud.flushed;
                 if flush_now {
                     ud.flushed = true;
@@ -577,11 +624,16 @@ fn pw_thread(
                 if quit_now {
                     ud.should_quit = true;
                 } else {
-                    ud.drain_deadline = Some(Instant::now() + Duration::from_millis(750));
+                    // Ring holds ~250 ms of audio; allow startup + drain.
+                    let grace = if has_audio { 3_000 } else { 750 };
+                    ud.drain_deadline = Some(Instant::now() + Duration::from_millis(grace));
                 }
+                let dead = Arc::clone(&ud.stream_dead);
+                let err_slot = Arc::clone(&ud.last_error);
                 drop(ud);
 
                 if flush_now && stream_c.flush(true).is_err() {
+                    record_error(&err_slot, &dead, "PipeWire flush failed".to_string());
                     st.borrow_mut().should_quit = true;
                 }
             }
@@ -601,6 +653,9 @@ fn pw_thread(
         };
         mainloop.loop_().iterate(timeout);
     }
+    // Any thread exit is terminal for writers: fail fast instead of letting
+    // the producer spin until its ring timeout.
+    stream_dead.store(true, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -609,13 +664,22 @@ mod tests {
 
     #[test]
     fn maps_bit_depths_to_spa_audio_formats() {
-        assert_eq!(core_format_for(16), (SampleFormat::S16Le, 16, AudioFormat::S16LE));
+        assert_eq!(
+            core_format_for(16),
+            (SampleFormat::S16Le, 16, AudioFormat::S16LE)
+        );
         assert_eq!(
             core_format_for(24),
             (SampleFormat::S24Le, 24, AudioFormat::S24_32LE)
         );
-        assert_eq!(core_format_for(32), (SampleFormat::S32Le, 32, AudioFormat::S32LE));
-        assert_eq!(core_format_for(0), (SampleFormat::S32Le, 32, AudioFormat::S32LE));
+        assert_eq!(
+            core_format_for(32),
+            (SampleFormat::S32Le, 32, AudioFormat::S32LE)
+        );
+        assert_eq!(
+            core_format_for(0),
+            (SampleFormat::S32Le, 32, AudioFormat::S32LE)
+        );
     }
 
     #[test]
@@ -646,9 +710,21 @@ mod tests {
         assert!(!out.is_bit_perfect());
         let silence = vec![0i32; 1024 * 2];
         for _ in 0..10 {
-            out.write_interleaved_i32(&silence).expect("write to PipeWire");
+            out.write_interleaved_i32(&silence)
+                .expect("write to PipeWire");
         }
         assert_eq!(out.frames_written(), 10_240);
+        // Frames must actually be consumed by the server (realtime), not
+        // just queued in the ring: 10240 frames @48k = ~213 ms of audio.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while out.frames_consumed() < 10_240 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            out.frames_consumed(),
+            10_240,
+            "PipeWire server did not consume the written frames"
+        );
     }
 
     #[test]

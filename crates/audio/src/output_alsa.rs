@@ -456,6 +456,9 @@ impl AlsaOutput {
 /// Write all of `buf` through `io`, handling partial writes (`writei`
 /// returns *frames* written, so advance by frames × elems_per_frame)
 /// and recovering from xruns a bounded number of times.
+/// Write all frames, returning `(frames_actually_written, result)` so the
+/// caller can account for a partially written buffer on error (the engine
+/// retries only the unwritten tail on a reopened output).
 fn write_all<T: Copy>(
     io: &alsa::pcm::IO<'_, T>,
     pcm: &PCM,
@@ -463,23 +466,29 @@ fn write_all<T: Copy>(
     elems_per_frame: usize,
     device: &str,
     released: Option<&AtomicBool>,
-) -> Result<()> {
+) -> (u64, Result<()>) {
     let mut offset = 0usize;
     let mut recoveries = 0u32;
     let mut stalls = 0u32;
     while offset < buf.len() {
         if released.is_some_and(|f| f.load(Ordering::SeqCst)) {
-            return Err(boxed(format!(
-                "ALSA device {device} released to higher-priority requester"
-            )));
+            return (
+                (offset / elems_per_frame) as u64,
+                Err(boxed(format!(
+                    "ALSA device {device} released to higher-priority requester"
+                ))),
+            );
         }
         match io.writei(&buf[offset..]) {
             Ok(0) => {
                 stalls += 1;
                 if stalls > 1000 {
-                    return Err(boxed(format!(
-                        "ALSA writei returned 0 repeatedly on {device}"
-                    )));
+                    return (
+                        (offset / elems_per_frame) as u64,
+                        Err(boxed(format!(
+                            "ALSA writei returned 0 repeatedly on {device}"
+                        ))),
+                    );
                 }
                 std::thread::yield_now();
             }
@@ -490,16 +499,23 @@ fn write_all<T: Copy>(
             Err(e) => {
                 recoveries += 1;
                 if recoveries > 50 {
-                    return Err(boxed(format!(
-                        "ALSA writei failed repeatedly on {device}: {e}"
-                    )));
+                    return (
+                        (offset / elems_per_frame) as u64,
+                        Err(boxed(format!(
+                            "ALSA writei failed repeatedly on {device}: {e}"
+                        ))),
+                    );
                 }
-                pcm.try_recover(e, true)
-                    .map_err(|e| boxed(format!("ALSA recover on {device}: {e}")))?;
+                if let Err(e) = pcm.try_recover(e, true) {
+                    return (
+                        (offset / elems_per_frame) as u64,
+                        Err(boxed(format!("ALSA recover on {device}: {e}"))),
+                    );
+                }
             }
         }
     }
-    Ok(())
+    ((offset / elems_per_frame) as u64, Ok(()))
 }
 
 impl Output for AlsaOutput {
@@ -515,7 +531,7 @@ impl Output for AlsaOutput {
         }
         let channels = self.channels.max(1) as usize;
         let released = self.released_flag.as_deref();
-        let result: Result<()> = match self.format {
+        let (written_frames, result): (u64, Result<()>) = match self.format {
             SampleFormat::S16Le => {
                 self.scratch_i16.resize(samples.len(), 0);
                 for (dst, src) in self.scratch_i16.iter_mut().zip(samples.iter()) {
@@ -566,8 +582,10 @@ impl Output for AlsaOutput {
                 )
             }
         };
+        // Count frames actually accepted by the device even on error, so
+        // the engine can retry only the unwritten tail after a reopen.
+        self.frames += written_frames;
         result?;
-        self.frames += (samples.len() / channels) as u64;
         Ok(())
     }
 

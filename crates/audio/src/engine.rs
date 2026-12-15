@@ -206,7 +206,9 @@ struct Shared {
     shutdown: AtomicBool,
     error: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
-    current_info: Mutex<Option<StreamInfo>>,
+    /// `(epoch, info)`: info is only trustworthy for reopens when the
+    /// epoch matches the current one (see `current_info_for_epoch`).
+    current_info: Mutex<Option<(u64, StreamInfo)>>,
     pending_info: Mutex<Option<StreamInfo>>,
     pending_transition: Mutex<Option<FormatTransition>>,
     opened_format: Mutex<Option<OpenedFormat>>,
@@ -226,12 +228,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(
-        fades_enabled: bool,
-        fade_ms: u32,
-        rg_mode: ReplayGainMode,
-        rg_preamp_db: f64,
-    ) -> Self {
+    fn new(fades_enabled: bool, fade_ms: u32, rg_mode: ReplayGainMode, rg_preamp_db: f64) -> Self {
         Self {
             state: AtomicU8::new(PlayerState::Stopped.to_u8()),
             paused: AtomicBool::new(false),
@@ -299,15 +296,27 @@ impl Shared {
             .and_then(|mut slot| slot.take())
     }
     fn has_pending_info(&self) -> bool {
-        self.pending_info
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some()
+        self.pending_info.lock().ok().and_then(|g| *g).is_some()
     }
     fn clear_pending_info(&self) {
         if let Ok(mut slot) = self.pending_info.lock() {
             *slot = None;
+        }
+    }
+    /// Current-track info only if loaded under `epoch`. Stale info from a
+    /// previous track (e.g. after Play started a new track whose load has
+    /// not landed yet) must never drive an output reopen.
+    fn current_info_for_epoch(&self, epoch: u64) -> Option<StreamInfo> {
+        self.current_info
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, info)| info)
+    }
+    fn set_current_info(&self, epoch: u64, info: StreamInfo) {
+        if let Ok(mut slot) = self.current_info.lock() {
+            *slot = Some((epoch, info));
         }
     }
     fn set_pending_transition(&self, tr: FormatTransition) {
@@ -391,20 +400,10 @@ enum DecodeCommand {
 }
 
 enum DecodeEvent {
-    Loaded {
-        info: StreamInfo,
-        epoch: u64,
-    },
-    SeekDone {
-        epoch: u64,
-    },
-    Ended {
-        epoch: u64,
-    },
-    Failed {
-        msg: String,
-        epoch: u64,
-    },
+    Loaded { info: StreamInfo, epoch: u64 },
+    SeekDone { epoch: u64 },
+    Ended { epoch: u64 },
+    Failed { msg: String, epoch: u64 },
 }
 
 fn wait_ack(shared: &Shared, epoch: u64) {
@@ -809,12 +808,8 @@ fn decode_thread(
                                         shared.clear_pending_transition();
                                         continue;
                                     }
-                                    let opened_ok = shared
-                                        .opened_format
-                                        .lock()
-                                        .ok()
-                                        .and_then(|g| *g)
-                                        .is_some();
+                                    let opened_ok =
+                                        shared.opened_format.lock().ok().and_then(|g| *g).is_some();
                                     if !opened_ok {
                                         decoder = None;
                                         production_finished = true;
@@ -888,6 +883,7 @@ fn decode_thread(
                     if source_timeline >= end && !production_finished {
                         // CUE-track end reached: flush and signal EOF
                         // exactly like a natural track end.
+                        let mut flush_failed = false;
                         if let Some(mut w) = resampler.take() {
                             resampled_out.clear();
                             match w.process_stage(true, &mut resampled_out) {
@@ -902,6 +898,7 @@ fn decode_thread(
                                     );
                                 }
                                 Err(e) => {
+                                    flush_failed = true;
                                     let _ = evt_tx.send(DecodeEvent::Failed {
                                         msg: format!("resampler flush: {e}"),
                                         epoch: seen_epoch,
@@ -911,7 +908,11 @@ fn decode_thread(
                         }
                         production_finished = true;
                         shared.decode_eof.store(true, Ordering::SeqCst);
-                        let _ = evt_tx.send(DecodeEvent::Ended { epoch: seen_epoch });
+                        // A flush failure already skipped this track via the
+                        // Failed handler; Ended would skip a second track.
+                        if !flush_failed {
+                            let _ = evt_tx.send(DecodeEvent::Ended { epoch: seen_epoch });
+                        }
                         continue;
                     }
                 }
@@ -926,6 +927,13 @@ fn decode_thread(
                 // Engage the resampler when the negotiated output rate
                 // differs from the source rate (ALSA nearest-rate fallback).
                 let target_rate = shared.output_rate.load(Ordering::SeqCst) as u32;
+                if target_rate == 0 {
+                    // Rate is zeroed while the output reopens. Wait instead
+                    // of dropping the resampler (and its staged samples);
+                    // the reopen restores a rate and production resumes.
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
                 let source_rate = d.stream_info().sample_rate;
                 if target_rate > 0 && target_rate != source_rate {
                     let needs_new = match &resampler {
@@ -955,6 +963,7 @@ fn decode_thread(
                 }
                 match d.next_chunk(&mut buf) {
                     Ok(0) => {
+                        let mut flush_failed = false;
                         if let Some(mut w) = resampler.take() {
                             resampled_out.clear();
                             match w.process_stage(true, &mut resampled_out) {
@@ -969,6 +978,7 @@ fn decode_thread(
                                     );
                                 }
                                 Err(e) => {
+                                    flush_failed = true;
                                     let _ = evt_tx.send(DecodeEvent::Failed {
                                         msg: format!("resampler flush: {e}"),
                                         epoch: seen_epoch,
@@ -978,13 +988,17 @@ fn decode_thread(
                         }
                         production_finished = true;
                         shared.decode_eof.store(true, Ordering::SeqCst);
-                        let _ = evt_tx.send(DecodeEvent::Ended { epoch: seen_epoch });
+                        // A flush failure already skipped this track via the
+                        // Failed handler; Ended would skip a second track.
+                        if !flush_failed {
+                            let _ = evt_tx.send(DecodeEvent::Ended { epoch: seen_epoch });
+                        }
                     }
                     Ok(n) => {
                         let ch = production_channels.max(1);
                         let n = if let Some(end) = current_end {
-                            let budget = (end.saturating_sub(source_timeline) as usize)
-                                .saturating_mul(ch);
+                            let budget =
+                                (end.saturating_sub(source_timeline) as usize).saturating_mul(ch);
                             n.min(budget)
                         } else {
                             n
@@ -1153,9 +1167,7 @@ fn process_boundaries(shared: &Shared, tl: &mut TimelineState, out_rate: u32) {
                 tl.track_seek_base = b.track_start.unwrap_or(0);
                 tl.track_source_rate = b.info.sample_rate;
                 shared.current_index.store(b.index as u64, Ordering::SeqCst);
-                if let Ok(mut slot) = shared.current_info.lock() {
-                    *slot = Some(b.info);
-                }
+                shared.set_current_info(shared.epoch.load(Ordering::SeqCst), b.info);
                 shared
                     .rg_target_gain_bits
                     .store(b.rg_gain.to_bits(), Ordering::SeqCst);
@@ -1178,6 +1190,10 @@ struct OutputSink {
 impl OutputSink {
     fn release_current(&mut self, shared: &Shared) {
         drop(self.current.take());
+        // Pause decode production until a fresh output is opened, so the
+        // resampler is not dropped (and staged samples lost) while the
+        // negotiated rate is zeroed below.
+        shared.output_ready.store(false, Ordering::SeqCst);
         if let Some(f) = self.factory.as_mut() {
             f.release_reservation();
         }
@@ -1196,14 +1212,22 @@ impl OutputSink {
         err: Box<dyn std::error::Error + Send + Sync>,
         shared: &Shared,
     ) {
-        shared.set_error(err.to_string());
         self.buffer.clear();
         let released = self.current.as_ref().is_some_and(|o| o.is_released());
-        if self.factory.is_some() || released {
-            // Retire the broken/released output so the next Play/Restart
-            // reopens a fresh stream (and an externally released device is
-            // freed immediately even without a factory).
+        if self.factory.is_some() {
+            // Recoverable: a factory can reopen. Do NOT record a terminal
+            // error — fade-tail writes on epoch flush/pause also land here,
+            // and poisoning `shared.error` would kill the next track even
+            // when its reopen succeeds. `open_fresh` records the error if
+            // the reopen itself fails.
             self.release_current(shared);
+        } else {
+            shared.set_error(err.to_string());
+            if released {
+                // Externally released device is freed immediately even
+                // without a factory.
+                self.release_current(shared);
+            }
         }
     }
 
@@ -1226,6 +1250,17 @@ impl OutputSink {
     }
 
     fn open_fresh(&mut self, info: StreamInfo, shared: &Shared) -> bool {
+        if self.factory.is_none() {
+            // Fixed output: keep it (decode resamples to its rate) instead
+            // of dropping it permanently for the session. The error is
+            // recorded for visibility but playback continues.
+            shared.set_error(format!(
+                "track format ({} Hz/{} ch/{}-bit) differs from the fixed \
+                 output; reopening requires Player::with_factory",
+                info.sample_rate, info.channels, info.bits_per_sample
+            ));
+            return false;
+        }
         if let Some(old) = self.current.take() {
             match &mut self.factory {
                 Some(f) => f.recycle(old),
@@ -1244,8 +1279,13 @@ impl OutputSink {
                         self.fade_frames =
                             ((new_out.sample_rate() / 1000) * shared.fade_ms.max(1)) as u64;
                         self.fade_in.total = self.fade_frames;
-                        self.fade_in.remaining = self.fade_frames;
+                        // Reopens are transparent (write-error recovery,
+                        // release/resume, gapless format change): never
+                        // re-arm the fade-in here. Discontinuities arm it
+                        // in the epoch branch / pause-resume instead.
+                        self.fade_in.remaining = 0;
                     }
+                    shared.output_ready.store(true, Ordering::SeqCst);
                     let out_rate = new_out.sample_rate();
                     let out_ch = new_out.channels();
                     let out_bits = new_out.bits_per_sample();
@@ -1268,6 +1308,7 @@ impl OutputSink {
                     true
                 }
                 Err(e) => {
+                    shared.output_ready.store(false, Ordering::SeqCst);
                     shared.output_rate.store(0, Ordering::SeqCst);
                     shared.output_bit_perfect.store(false, Ordering::SeqCst);
                     if let Ok(mut slot) = shared.output_backend.lock() {
@@ -1278,6 +1319,7 @@ impl OutputSink {
                 }
             },
             None => {
+                shared.output_ready.store(false, Ordering::SeqCst);
                 shared.output_rate.store(0, Ordering::SeqCst);
                 shared.output_bit_perfect.store(false, Ordering::SeqCst);
                 if let Ok(mut slot) = shared.output_backend.lock() {
@@ -1301,8 +1343,7 @@ impl OutputSink {
         shared: &Shared,
     ) {
         let frames = (whole / self.channels) as u64;
-        self.fade_in
-            .apply(&mut self.buffer[..whole], self.channels);
+        self.fade_in.apply(&mut self.buffer[..whole], self.channels);
         let out_rate_u32 = self.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
         let old_channels = self.channels;
         let out_rate = out_rate_u32.max(1) as f64;
@@ -1367,6 +1408,11 @@ impl OutputSink {
             &dsp.scratch_dsp[..]
         };
         let was_released = self.current.as_ref().is_some_and(|o| o.is_released());
+        let frames_before = self
+            .current
+            .as_ref()
+            .map(|o| o.frames_written())
+            .unwrap_or(0);
         let first_err = if was_released {
             Some(Box::<dyn std::error::Error + Send + Sync>::from(
                 "output device released to higher-priority requester",
@@ -1381,11 +1427,24 @@ impl OutputSink {
         let write_result = match first_err {
             None => Ok(()),
             Some(err) => {
+                // Frames the old output accepted before failing: only the
+                // unwritten tail is retried on the reopened output, never
+                // the whole chunk (which would replay the accepted prefix).
+                let accepted_samples = if was_released {
+                    0
+                } else {
+                    let delta = self
+                        .current
+                        .as_ref()
+                        .map(|o| o.frames_written().saturating_sub(frames_before))
+                        .unwrap_or(0) as usize;
+                    (delta * old_channels).min(samples.len())
+                };
                 // Attempt one transparent reopen on device loss, PipeWire node
                 // replacement, or ReserveDevice1 release when factory-backed.
-                let released_now = was_released
-                    || self.current.as_ref().is_some_and(|o| o.is_released());
-                let info = shared.current_info.lock().ok().and_then(|g| *g);
+                let released_now =
+                    was_released || self.current.as_ref().is_some_and(|o| o.is_released());
+                let info = shared.current_info_for_epoch(shared.epoch.load(Ordering::SeqCst));
                 if self.factory.is_some() {
                     if let Some(info) = info {
                         if released_now {
@@ -1402,12 +1461,33 @@ impl OutputSink {
                                 } else {
                                     &dsp.scratch_dsp[..]
                                 };
-                                self.current
+                                match self
+                                    .current
                                     .as_mut()
                                     .expect("reopened output")
-                                    .write_interleaved_i32(samples)
+                                    .write_interleaved_i32(&samples[accepted_samples..])
+                                {
+                                    Ok(()) => Ok(()),
+                                    Err(e2) => {
+                                        // A just-opened output that cannot
+                                        // write is unrecoverable this chunk.
+                                        shared.set_error(e2.to_string());
+                                        Err(e2)
+                                    }
+                                }
                             } else {
-                                Err("reopened output format changed mid-chunk".into())
+                                // Format changed mid-chunk: the tail is staged
+                                // for the old rate. Drop it (<=1 chunk gap) and
+                                // count the chunk as consumed so timelines stay
+                                // aligned; decode resyncs at the new rate.
+                                eprintln!(
+                                    "player: reopened output format changed mid-chunk \
+                                     ({}->{} Hz); dropping {} tail frames",
+                                    out_rate_u32,
+                                    new_rate,
+                                    frames - (accepted_samples / old_channels.max(1)) as u64,
+                                );
+                                Ok(())
                             }
                         } else {
                             // `open_fresh` already recorded the error.
@@ -1557,6 +1637,7 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
             shared.acked_epoch.store(epoch, Ordering::SeqCst);
             last_epoch = epoch;
             released_out_rate = 0;
+            released_channels = 0;
             sink.fade_in.remaining = sink.fade_frames;
             continue;
         }
@@ -1574,12 +1655,11 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
             if released_while_paused {
                 released_while_paused = false;
                 if sink.current.is_none() && !shared.has_pending_info() {
-                    if let Some(info) = shared.current_info.lock().ok().and_then(|g| *g) {
+                    if let Some(info) = shared.current_info_for_epoch(epoch) {
                         if sink.open_fresh(info, &shared) && released_out_rate > 0 {
                             let new_rate =
                                 sink.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
-                            if new_rate != released_out_rate || sink.channels != released_channels
-                            {
+                            if new_rate != released_out_rate || sink.channels != released_channels {
                                 sink.handle_write_error(
                                     "reopened output format changed while paused".into(),
                                     &shared,
@@ -1712,7 +1792,7 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                     // Released while momentarily waiting for decoded samples.
                     let old_rate = sink.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
                     let old_channels = sink.channels;
-                    let info = shared.current_info.lock().ok().and_then(|g| *g);
+                    let info = shared.current_info_for_epoch(shared.epoch.load(Ordering::SeqCst));
                     if sink.factory.is_some() {
                         sink.release_current(&shared);
                         if let Some(info) = info {
@@ -1753,9 +1833,7 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                             shared
                                 .current_index
                                 .store(tr.index as u64, Ordering::SeqCst);
-                            if let Ok(mut slot) = shared.current_info.lock() {
-                                *slot = Some(tr.info);
-                            }
+                            shared.set_current_info(shared.epoch.load(Ordering::SeqCst), tr.info);
                             shared
                                 .rg_target_gain_bits
                                 .store(tr.rg_gain.to_bits(), Ordering::SeqCst);
@@ -1784,6 +1862,16 @@ fn start_track(
     item: QueueItem,
     index: usize,
 ) -> u64 {
+    start_track_inner(shared, dec_tx, item, index, false)
+}
+
+fn start_track_inner(
+    shared: &Shared,
+    dec_tx: &crossbeam_channel::Sender<DecodeCommand>,
+    item: QueueItem,
+    index: usize,
+    stay_paused: bool,
+) -> u64 {
     shared.playback_finished.store(false, Ordering::SeqCst);
     shared.decode_eof.store(false, Ordering::SeqCst);
     shared.gapless_loading.store(false, Ordering::SeqCst);
@@ -1792,8 +1880,12 @@ fn start_track(
         .store(item.start.unwrap_or(0), Ordering::SeqCst);
     shared.play_generation.fetch_add(1, Ordering::SeqCst);
     let epoch = shared.bump_epoch();
-    shared.paused.store(false, Ordering::SeqCst);
-    let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+    if stay_paused {
+        let _ = dec_tx.send(DecodeCommand::SetPaused(true));
+    } else {
+        shared.paused.store(false, Ordering::SeqCst);
+        let _ = dec_tx.send(DecodeCommand::SetPaused(false));
+    }
     let _ = dec_tx.send(DecodeCommand::Load {
         path: item.path,
         epoch,
@@ -1834,10 +1926,7 @@ fn controller_thread(
                 DecodeEvent::Failed { msg, epoch } => {
                     if epoch == current_epoch {
                         if state != PlayerState::Stopped && current_idx + 1 < queue.len() {
-                            eprintln!(
-                                "player: {msg} (skipping failed track {})",
-                                current_idx + 1
-                            );
+                            eprintln!("player: {msg} (skipping failed track {})", current_idx + 1);
                             current_idx += 1;
                             if state == PlayerState::Playing && track_active {
                                 shared.playback_finished.store(false, Ordering::SeqCst);
@@ -1851,13 +1940,22 @@ fn controller_thread(
                                 });
                             } else {
                                 track_active = false;
-                                current_epoch = start_track(
+                                // A failure while paused (e.g. failed seek)
+                                // must load the next track paused, not
+                                // autoplay it.
+                                let stay_paused = shared.paused.load(Ordering::SeqCst);
+                                current_epoch = start_track_inner(
                                     &shared,
                                     &dec_tx,
                                     queue[current_idx].clone(),
                                     current_idx,
+                                    stay_paused,
                                 );
-                                state = PlayerState::Playing;
+                                state = if stay_paused {
+                                    PlayerState::Paused
+                                } else {
+                                    PlayerState::Playing
+                                };
                             }
                         } else {
                             eprintln!("player: {msg}");
@@ -1872,9 +1970,7 @@ fn controller_thread(
                 DecodeEvent::Loaded { info, epoch } => {
                     if epoch == current_epoch {
                         track_active = true;
-                        if let Ok(mut slot) = shared.current_info.lock() {
-                            *slot = Some(info);
-                        }
+                        shared.set_current_info(epoch, info);
                         let rg = shared.compute_rg(info);
                         shared
                             .rg_target_gain_bits
@@ -2030,6 +2126,13 @@ fn controller_thread(
                             shared.gapless_loading.store(false, Ordering::SeqCst);
                             shared.seek_target.store(frames, Ordering::SeqCst);
                             current_epoch = shared.bump_epoch();
+                            // Same track, new epoch: re-tag its info so
+                            // epoch-gated reopen paths keep working.
+                            if let Ok(mut slot) = shared.current_info.lock() {
+                                if let Some((_, info)) = *slot {
+                                    *slot = Some((current_epoch, info));
+                                }
+                            }
                             let _ = dec_tx.send(DecodeCommand::Seek {
                                 frames,
                                 epoch: current_epoch,
@@ -2063,7 +2166,7 @@ fn controller_thread(
                             *slot = (mode, preamp_db);
                         }
                         if let Ok(slot) = shared.current_info.lock() {
-                            if let Some(info) = *slot {
+                            if let Some((_, info)) = *slot {
                                 let rg = replaygain_linear(
                                     info.replaygain_track_db,
                                     info.replaygain_album_db,
@@ -2336,6 +2439,10 @@ impl Player {
     pub fn set_volume_db(&self, db: f64) {
         let _ = self.cmd_tx.send(PlayerCommand::SetVolumeDb(db));
     }
+    /// Current target volume in dB (e.g. after an MPRIS `SetVolume`).
+    pub fn volume_db(&self) -> f64 {
+        f64::from_bits(self.shared.volume_target_db_bits.load(Ordering::SeqCst))
+    }
     pub fn set_replaygain(&self, mode: ReplayGainMode, preamp_db: f64) {
         let _ = self
             .cmd_tx
@@ -2355,11 +2462,19 @@ impl Player {
     }
     /// Stream info of the currently loaded track, once known.
     pub fn current_info(&self) -> Option<StreamInfo> {
-        self.shared.current_info.lock().ok().and_then(|slot| *slot)
+        self.shared
+            .current_info
+            .lock()
+            .ok()
+            .and_then(|slot| slot.map(|(_, info)| info))
     }
     /// Most recent decode or output error message, cleared on next transport action.
     pub fn last_error(&self) -> Option<String> {
-        self.shared.last_error.lock().ok().and_then(|slot| slot.clone())
+        self.shared
+            .last_error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
     /// Poll until `target` is reached or `timeout` elapses.
     pub fn wait_for_state(&self, target: PlayerState, timeout: Duration) -> bool {
@@ -3193,7 +3308,7 @@ mod tests {
             replaygain_album_db: None,
             replaygain_peak: None,
         };
-        *shared.current_info.lock().unwrap() = Some(info1);
+        *shared.current_info.lock().unwrap() = Some((shared.epoch.load(Ordering::SeqCst), info1));
         shared
             .rg_target_gain_bits
             .store(1.0f64.to_bits(), Ordering::SeqCst);
@@ -3211,7 +3326,7 @@ mod tests {
             track_source_rate: 48_000,
         };
         process_boundaries(&shared, &mut tl, 48_000);
-        assert_eq!(shared.current_info.lock().unwrap().unwrap(), info1);
+        assert_eq!(shared.current_info.lock().unwrap().unwrap().1, info1);
         assert_eq!(
             f64::from_bits(shared.rg_target_gain_bits.load(Ordering::SeqCst)),
             1.0
@@ -3220,10 +3335,9 @@ mod tests {
 
         tl.epoch_out_frames = 12_000;
         process_boundaries(&shared, &mut tl, 48_000);
-        assert_eq!(shared.current_info.lock().unwrap().unwrap(), info2);
+        assert_eq!(shared.current_info.lock().unwrap().unwrap().1, info2);
         assert!(
-            (f64::from_bits(shared.rg_target_gain_bits.load(Ordering::SeqCst)) - 0.5).abs()
-                < 1e-6
+            (f64::from_bits(shared.rg_target_gain_bits.load(Ordering::SeqCst)) - 0.5).abs() < 1e-6
         );
         assert_eq!(shared.current_index.load(Ordering::SeqCst), 1);
         assert_eq!(shared.position_frames.load(Ordering::SeqCst), 2_000);
@@ -3406,6 +3520,153 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Output that accepts exactly `FAIL_AFTER_FRAMES` frames in total
+    /// (across however many writes the sink happens to make — chunk sizes
+    /// vary with ring timing), then errors. `frames_written` accounts
+    /// accepted frames accurately, like the real backends now do.
+    struct PartialFailOutput {
+        frames: Arc<AtomicU64>,
+        recorded: Arc<Mutex<Vec<i32>>>,
+        channels: u16,
+        sample_rate: u32,
+        bits_per_sample: u16,
+    }
+
+    impl Output for PartialFailOutput {
+        fn write_interleaved_i32(&mut self, samples: &[i32]) -> Result<()> {
+            const FAIL_AFTER_FRAMES: u64 = 8192 + 1000;
+            let ch = self.channels.max(1) as usize;
+            let total_before = self.frames.load(Ordering::SeqCst);
+            if total_before >= FAIL_AFTER_FRAMES {
+                return Err("simulated disconnect".into());
+            }
+            let room = (FAIL_AFTER_FRAMES - total_before) as usize;
+            let accept = (room * ch).min(samples.len());
+            self.recorded
+                .lock()
+                .unwrap()
+                .extend_from_slice(&samples[..accept]);
+            self.frames
+                .fetch_add((accept / ch) as u64, Ordering::SeqCst);
+            if accept < samples.len() {
+                Err("simulated disconnect mid-chunk".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn frames_written(&self) -> u64 {
+            self.frames.load(Ordering::SeqCst)
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn bits_per_sample(&self) -> u16 {
+            self.bits_per_sample
+        }
+    }
+
+    struct PartialThenRecordingFactory {
+        opens: Arc<AtomicU64>,
+        recorded: Arc<Mutex<Vec<i32>>>,
+        second_rate: u32,
+    }
+
+    impl OutputFactory for PartialThenRecordingFactory {
+        fn open(&mut self, info: StreamInfo) -> Result<Box<dyn Output>> {
+            if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(Box::new(PartialFailOutput {
+                    frames: Arc::new(AtomicU64::new(0)),
+                    recorded: Arc::clone(&self.recorded),
+                    channels: info.channels,
+                    sample_rate: info.sample_rate,
+                    bits_per_sample: info.bits_per_sample,
+                }))
+            } else {
+                Ok(Box::new(RecordingOutput {
+                    recorded: Arc::clone(&self.recorded),
+                    written_frames: Arc::new(AtomicU64::new(0)),
+                    channels: info.channels,
+                    sample_rate: self.second_rate,
+                    bits_per_sample: info.bits_per_sample,
+                }))
+            }
+        }
+    }
+
+    #[test]
+    fn output_partial_write_retries_only_tail() {
+        let path = write_temp_wav(24_000, "err_partial");
+        let opens = Arc::new(AtomicU64::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let factory = PartialThenRecordingFactory {
+            opens: Arc::clone(&opens),
+            recorded: Arc::clone(&recorded),
+            second_rate: 48_000,
+        };
+        let player = Player::with_factory(
+            Box::new(factory),
+            PlayerConfig {
+                fades_enabled: false,
+                ..Default::default()
+            },
+        );
+        player.play(&path);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "reopens mid-chunk and finishes (state={:?})",
+            player.state()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        let rec = recorded.lock().unwrap();
+        // Accepted prefix must not be replayed: exact sample sequence.
+        assert_eq!(rec.len(), 24_000 * 2);
+        for (i, &v) in rec.iter().enumerate() {
+            assert_eq!(v, expected_i32(i), "sample {i}");
+        }
+        player.shutdown();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn output_reopen_rate_change_drops_tail_but_continues() {
+        let path = write_temp_wav(24_000, "err_ratechange");
+        let opens = Arc::new(AtomicU64::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let factory = PartialThenRecordingFactory {
+            opens: Arc::clone(&opens),
+            recorded: Arc::clone(&recorded),
+            second_rate: 22_050,
+        };
+        let player = Player::with_factory(
+            Box::new(factory),
+            PlayerConfig {
+                fades_enabled: false,
+                ..Default::default()
+            },
+        );
+        player.play(&path);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "rate-change reopen drops the tail but keeps playing (state={:?})",
+            player.state()
+        );
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        let rec = recorded.lock().unwrap();
+        // Chunks before the failure plus the accepted prefix are exact;
+        // the rest is resampled audio on the new-rate output (length not
+        // asserted), but playback did not stop.
+        let prefix = (8192 + 1000) * 2;
+        assert!(rec.len() > prefix, "audio continued after the drop");
+        for (i, &v) in rec[..prefix].iter().enumerate() {
+            assert_eq!(v, expected_i32(i), "prefix sample {i}");
+        }
+        player.shutdown();
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn output_error_resets_output_so_restart_recovers() {
         let path = write_temp_wav(24_000, "err_recover");
@@ -3442,7 +3703,10 @@ mod tests {
             "restart reopens fresh output and finishes (state={:?})",
             player.state()
         );
-        assert!(player.last_error().is_none(), "last_error clears on restart");
+        assert!(
+            player.last_error().is_none(),
+            "last_error clears on restart"
+        );
         assert_eq!(opens.load(Ordering::SeqCst), 3);
         assert_eq!(recorded.lock().unwrap().len(), 24_000 * 2);
         player.shutdown();
@@ -3542,10 +3806,11 @@ mod tests {
         fn open(&mut self, info: StreamInfo) -> Result<Box<dyn Output>> {
             let n = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
             let bit_perfect = n == 1;
-            self.events
-                .lock()
-                .unwrap()
-                .push(if bit_perfect { "open_hw" } else { "open_fallback" });
+            self.events.lock().unwrap().push(if bit_perfect {
+                "open_hw"
+            } else {
+                "open_fallback"
+            });
             Ok(Box::new(ReleasableOutput {
                 release_flag: Arc::clone(&self.release_flag),
                 drop_flag: Arc::clone(&self.drop_flag),

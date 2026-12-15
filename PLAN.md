@@ -422,3 +422,53 @@ and `cargo run -p muktosur-app --features gui --bin spike_gtk_columns`.
 - Verified: 70 default workspace tests (18 core, 45 audio, 7 app) + 5 ignored audio/PipeWire/`snd-aloop`
   tests pass, `clippy --workspace --all-targets -D warnings` clean in both `v4_6` and `v4_14` modes,
   live `DISPLAY=:0` GUI verified via isolated D-Bus/MPRIS + screenshots, host `.deb` rebuilt and installed.
+
+### Post-review hardening (2026-12-15)
+
+Independent review of the three commits above found 2 blockers and a
+reopen-correctness cluster; all fixed here:
+
+- **Mute crash (blocker)**: `toggle_mute` called `set_value` under a live
+  `borrow_mut`, synchronously re-entering the volume handler's
+  `borrow_mut` (panic/abort). Handler now `try_borrow_mut`s and bails;
+  `toggle_mute` / Settings Apply apply volume themselves via `apply_volume`.
+- **Atomic tag writes (blocker)**: `write_metadata` now edits a temp copy
+  in the same directory, fsyncs, and renames over the original (no more
+  truncate-in-place data-loss window); applies to *all* tag sets (no
+  resurrection from RIFF INFO/APE/ID3v1), sanitizes input, skips no-op
+  writes. Tag editor writes on a worker thread (result via the loader
+  channel), refuses CUE-segment edits and editing the playing file, and
+  forces MPRIS metadata resend after editing the playing track.
+- **Reopen correctness**: ALSA/PipeWire report frames actually written on
+  error, so `flush_chunk` retries only the unwritten tail; rate/channel
+  change on reopen drops the tail (≤1 chunk) instead of stopping playback;
+  `output_ready` gates decode during reopen (resampler no longer dropped);
+  fade-tail/write errors no longer poison `shared.error` when a factory
+  can reopen; `open_fresh` never re-arms fade-in; fixed outputs are
+  retained on format change instead of dropped. `current_info` is now
+  epoch-tagged so stale info can't drive a reopen (seek re-tags).
+- **Skip-on-error**: paused failures load the next track paused (no
+  autoplay); resampler-flush `Failed` no longer also emits `Ended`
+  (double-skip). PipeWire: open timeout detaches instead of unbounded
+  join, `Drain` no longer discards queued audio, unsupported channel
+  layouts fail over to Pulse, thread exit marks the stream dead.
+- **DSP/CUE**: AutoEq fit returns no bands for out-of-range curves and
+  sorts/filters input; NaN values rejected in parametric profiles;
+  unrecognized multi-column curve headers error instead of using the raw
+  response; `magnitude_db` guards non-finite/tiny rates. CUE: carried
+  pregap tracks survive renumbering, per-FILE TITLE/PERFORMER kept,
+  pregap>start invalidated, checked time arithmetic.
+- **GUI/MPRIS/packaging**: EQ editor previews live (Cancel restores),
+  sanitizes + caps bands at 64; Clear Playlist asks first; MPRIS
+  `SetPosition` validates track-id and clamps to segment length, `Play`
+  no longer toggles, external `SetVolume` syncs back to the GUI slider;
+  default features now include `gui`; summary/badge tick caching.
+- **Tests**: +9 (79 passed, 5 ignored): partial-write tail retry,
+  rate-change reopen continues, secondary-tag clearing, failed-write
+  atomicity, AutoEq narrow-range/unsorted/NaN/header cases;
+  PipeWire silent test now asserts real consumption; `snd-aloop` test
+  skips gracefully without the module and counts factory opens.
+- Deferred minors: ALSA `RequestRelease` helper thread has no timeout
+  (acquire path is bounded at 8 s); removing one CUE/M3U8 segment row
+  doesn't persist (config granularity is per-file); GTK 4.6
+  `select_current_row` scroll fallback unverified on real 4.6.

@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use muktosur_core::StreamInfo;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
@@ -63,7 +63,10 @@ struct ProbedStream {
     opus_trim: (u64, Option<u64>),
 }
 
-fn probe_stream(source: Box<dyn MediaSource + Send>, extension: Option<&str>) -> Result<ProbedStream> {
+fn probe_stream(
+    source: Box<dyn MediaSource + Send>,
+    extension: Option<&str>,
+) -> Result<ProbedStream> {
     let mut format = probe_format(source, extension)?;
     let track = format
         .default_track(TrackType::Audio)
@@ -364,6 +367,24 @@ pub fn read_cover_art(path: &Path) -> Result<Option<CoverArt>> {
             return Ok(Some(cover));
         }
     }
+    // Last resort via lofty (e.g. APIC inside a WAV `id3 ` chunk).
+    if let Ok(tf) = lofty::read_from_path(path) {
+        use lofty::file::TaggedFileExt;
+        for tag in tf.tags() {
+            if let Some(pic) = tag.pictures().first() {
+                let data = pic.data().to_vec();
+                if !data.is_empty() {
+                    return Ok(Some(CoverArt {
+                        mime: pic
+                            .mime_type()
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "image/jpeg".to_string()),
+                        data,
+                    }));
+                }
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -421,15 +442,29 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
             if let Ok(tf) = lofty::read_from_path(path) {
                 use lofty::file::TaggedFileExt;
                 use lofty::tag::Accessor;
-                if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+                // Fill each missing field from any tag (primary first):
+                // fields can be split across e.g. an ID3 chunk and RIFF INFO.
+                for tag in tf.tags() {
                     if title.is_none() {
-                        title = tag.title().map(|s| s.into_owned());
+                        title = tag
+                            .title()
+                            .map(|s| s.into_owned())
+                            .filter(|s| !s.is_empty());
                     }
                     if artist.is_none() {
-                        artist = tag.artist().map(|s| s.into_owned());
+                        artist = tag
+                            .artist()
+                            .map(|s| s.into_owned())
+                            .filter(|s| !s.is_empty());
                     }
                     if album.is_none() {
-                        album = tag.album().map(|s| s.into_owned());
+                        album = tag
+                            .album()
+                            .map(|s| s.into_owned())
+                            .filter(|s| !s.is_empty());
+                    }
+                    if title.is_some() && artist.is_some() && album.is_some() {
+                        break;
                     }
                 }
             }
@@ -455,47 +490,131 @@ pub struct TagUpdate {
     pub album: Option<String>,
 }
 
+/// Normalize one user-supplied tag field: strip control characters
+/// (incl. NUL/newlines, which would corrupt some formats), trim, cap
+/// length. Empty result means "remove the field".
+fn sanitize_tag_field(value: Option<&str>) -> Option<String> {
+    let cleaned: String = value?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
 fn apply_tag_update(tag: &mut lofty::tag::Tag, update: &TagUpdate) {
     use lofty::tag::Accessor;
-    match update.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => tag.set_title(v.to_string()),
+    match sanitize_tag_field(update.title.as_deref()) {
+        Some(v) => tag.set_title(v),
         None => tag.remove_title(),
     }
-    match update.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => tag.set_artist(v.to_string()),
+    match sanitize_tag_field(update.artist.as_deref()) {
+        Some(v) => tag.set_artist(v),
         None => tag.remove_artist(),
     }
-    match update.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => tag.set_album(v.to_string()),
+    match sanitize_tag_field(update.album.as_deref()) {
+        Some(v) => tag.set_album(v),
         None => tag.remove_album(),
+    }
+}
+
+/// Unique temporary path next to `path` (same directory, same extension,
+/// so probers that rely on the extension still work; the rename back is
+/// atomic on the same filesystem).
+fn tag_temp_path(path: &Path) -> PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "audio".to_string());
+    let tmp_name = format!(".{file_name}.muktosur-tmp-{}-{stamp}", std::process::id());
+    match path.parent() {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
     }
 }
 
 /// Persist updated display tags to `path`, preserving unrelated tags,
 /// ReplayGain fields, and embedded cover art.
+///
+/// The edit is applied to a temporary copy in the same directory which is
+/// fsynced and atomically renamed over the original, so a crash, OOM or
+/// disk-full mid-write can never truncate the user's audio file. The
+/// update is applied to *every* tag set present (ID3v2, ID3v1, APE, RIFF
+/// INFO, …) so cleared values cannot resurrect from a secondary tag.
+/// Note: renaming replaces a symlink at `path` itself rather than
+/// following it to its target.
 pub fn write_metadata(path: &Path, update: &TagUpdate) -> Result<()> {
     use lofty::config::WriteOptions;
     use lofty::file::{AudioFile, TaggedFileExt};
     use lofty::probe::Probe;
-    use lofty::tag::{Tag, TagType};
+    use lofty::tag::Tag;
 
-    let mut tagged_file = Probe::open(path)?.guess_file_type()?.read()?;
-    let primary_type = tagged_file.primary_tag_type();
-    if tagged_file.primary_tag_mut().is_none() {
-        tagged_file.insert_tag(Tag::new(primary_type));
-    }
-    if let Some(tag) = tagged_file.primary_tag_mut() {
-        apply_tag_update(tag, update);
-    }
-    // Keep any existing ID3v1 tag in sync so ID3v1 fallback never surfaces
-    // stale deleted/overwritten values.
-    if primary_type != TagType::Id3v1 {
-        if let Some(id3v1) = tagged_file.tag_mut(TagType::Id3v1) {
-            apply_tag_update(id3v1, update);
+    let sets_any_field = sanitize_tag_field(update.title.as_deref()).is_some()
+        || sanitize_tag_field(update.artist.as_deref()).is_some()
+        || sanitize_tag_field(update.album.as_deref()).is_some();
+
+    // Probe read-only first: a pure-removal update against a file with no
+    // tags at all is a no-op and must not touch the file.
+    let existing_types: Vec<lofty::tag::TagType> = {
+        let probed = Probe::open(path)?.guess_file_type()?.read()?;
+        if !sets_any_field && probed.tags().is_empty() {
+            return Ok(());
         }
+        let mut types: Vec<lofty::tag::TagType> = Vec::new();
+        for tag in probed.tags() {
+            let ty = tag.tag_type();
+            if !types.contains(&ty) {
+                types.push(ty);
+            }
+        }
+        types
+    };
+
+    let permissions = std::fs::metadata(path)?.permissions();
+    let tmp_path = tag_temp_path(path);
+    let result = (|| -> Result<()> {
+        std::fs::copy(path, &tmp_path)?;
+        let mut tagged_file = Probe::open(&tmp_path)?.guess_file_type()?.read()?;
+        if sets_any_field && tagged_file.primary_tag().is_none() {
+            let primary_type = tagged_file.primary_tag_type();
+            tagged_file.insert_tag(Tag::new(primary_type));
+        }
+        // Apply to the primary tag and every secondary tag type present.
+        let mut types = existing_types;
+        let primary_type = tagged_file.primary_tag_type();
+        if !types.contains(&primary_type) {
+            types.push(primary_type);
+        }
+        for ty in types {
+            if let Some(tag) = tagged_file.tag_mut(ty) {
+                apply_tag_update(tag, update);
+            }
+        }
+        tagged_file.save_to_path(&tmp_path, WriteOptions::default())?;
+
+        // Durable, atomic replacement of the original.
+        let tmp_file = std::fs::OpenOptions::new().write(true).open(&tmp_path)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        std::fs::set_permissions(&tmp_path, permissions)?;
+        std::fs::rename(&tmp_path, path)?;
+        if let Some(dir) = path.parent() {
+            if let Ok(dir_file) = File::open(dir) {
+                let _ = dir_file.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    tagged_file.save_to_path(path, WriteOptions::default())?;
-    Ok(())
+    result
 }
 
 /// Decode an entire file, counting frames (Phase 0 probe tool).
@@ -1477,10 +1596,8 @@ mod tests {
         wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
         wav.extend_from_slice(&data);
 
-        let path = std::env::temp_dir().join(format!(
-            "muktosur-tag-test-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("muktosur-tag-test-{}.wav", std::process::id()));
         std::fs::write(&path, &wav).unwrap();
 
         write_metadata(
@@ -1514,6 +1631,106 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    fn minimal_wav_bytes() -> Vec<u8> {
+        let data = vec![0u8; 4096];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[test]
+    fn write_metadata_clears_secondary_tags() {
+        use lofty::config::WriteOptions;
+        use lofty::file::{AudioFile, TaggedFileExt};
+        use lofty::probe::Probe;
+        use lofty::tag::{Accessor, Tag, TagType};
+
+        let path =
+            std::env::temp_dir().join(format!("muktosur-tag-secondary-{}.wav", std::process::id()));
+        std::fs::write(&path, minimal_wav_bytes()).unwrap();
+
+        // Seed both a RIFF INFO tag and an ID3v2 tag with stale values.
+        let mut tf = Probe::open(&path)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .read()
+            .unwrap();
+        for ty in [TagType::RiffInfo, TagType::Id3v2] {
+            let mut tag = Tag::new(ty);
+            tag.set_title("OldTitle".to_string());
+            tag.set_artist("OldArtist".to_string());
+            tag.set_album("OldAlbum".to_string());
+            tf.insert_tag(tag);
+        }
+        tf.save_to_path(&path, WriteOptions::default()).unwrap();
+
+        // Clearing all fields must clear every tag set, or the values
+        // resurrect from the secondary tag on re-read.
+        write_metadata(&path, &TagUpdate::default()).unwrap();
+        let tf2 = lofty::read_from_path(&path).unwrap();
+        for tag in tf2.tags() {
+            assert_eq!(tag.title(), None, "stale title in {:?}", tag.tag_type());
+            assert_eq!(tag.artist(), None, "stale artist in {:?}", tag.tag_type());
+            assert_eq!(tag.album(), None, "stale album in {:?}", tag.tag_type());
+        }
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.artist, None);
+        assert_eq!(meta.album, None);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn write_metadata_failure_leaves_original_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("muktosur-tag-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("track.wav");
+        std::fs::write(&path, minimal_wav_bytes()).unwrap();
+        write_metadata(
+            &path,
+            &TagUpdate {
+                title: Some("Before".to_string()),
+                artist: Some("Artist".to_string()),
+                album: None,
+            },
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Make the directory read-only so the temp copy cannot be created:
+        // the write must fail and the original bytes must be untouched.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_metadata(
+            &path,
+            &TagUpdate {
+                title: Some("After".to_string()),
+                artist: None,
+                album: None,
+            },
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "write into read-only dir must fail");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let meta = read_metadata(&path).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Before"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     #[ignore = "needs ffmpeg binary"]
     fn write_metadata_preserves_flac_cover_art_and_replaygain() {
@@ -1522,7 +1739,15 @@ mod tests {
         let png = dir.join("cover.png");
         let flac = dir.join("track.flac");
         let status = std::process::Command::new("ffmpeg")
-            .args(["-y", "-f", "lavfi", "-i", "color=c=teal:s=16x16", "-frames:v", "1"])
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=teal:s=16x16",
+                "-frames:v",
+                "1",
+            ])
             .arg(&png)
             .output()
             .expect("ffmpeg present");

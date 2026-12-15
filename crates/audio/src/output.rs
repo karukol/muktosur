@@ -95,9 +95,9 @@ impl DualOutputFactory {
     ) -> Result<Box<dyn Output>> {
         #[cfg(feature = "pipewire")]
         {
-            Ok(Box::new(crate::output_pipewire::PipeWireOutput::open_target(
-                target, info,
-            )?))
+            Ok(Box::new(
+                crate::output_pipewire::PipeWireOutput::open_target(target, info)?,
+            ))
         }
         #[cfg(not(feature = "pipewire"))]
         {
@@ -254,8 +254,7 @@ impl OutputFactory for DualOutputFactory {
                     ),
                 }
             }
-            match AlsaOutput::open_with_reservation(&self.device, info, self.reservation.as_ref())
-            {
+            match AlsaOutput::open_with_reservation(&self.device, info, self.reservation.as_ref()) {
                 Ok(out) => {
                     if self.log_alsa_negotiated {
                         println!("ALSA negotiated: {}", out.negotiated_description());
@@ -269,6 +268,9 @@ impl OutputFactory for DualOutputFactory {
                             self.device
                         );
                         self.reservation = None;
+                        // Don't retry (and re-block on) reservation acquisition
+                        // at every later format reopen this session.
+                        self.yielded_to_requester = true;
                         Self::open_shared(info, Some(e))
                     } else {
                         Err(e)

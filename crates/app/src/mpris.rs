@@ -5,10 +5,10 @@
 //! Callbacks drive the engine through a `Weak<Player>`; the GTK thread
 //! pushes state changes back through a tokio mpsc command channel.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use mpris_server::{Metadata, PlaybackStatus, Player as MprisPlayer, Time};
+use mpris_server::{Metadata, PlaybackStatus, Player as MprisPlayer, Time, TrackId};
 use muktosur_audio::engine::{Player, PlayerState};
 
 enum MprisCommand {
@@ -50,6 +50,14 @@ fn path_to_file_uri(path: &str) -> String {
     out
 }
 
+fn play(p: &Player) {
+    match p.state() {
+        PlayerState::Playing | PlayerState::Seeking => {}
+        PlayerState::Paused => p.resume(),
+        PlayerState::Stopped | PlayerState::Ended => p.restart(),
+    }
+}
+
 fn toggle_play(p: &Player) {
     match p.state() {
         PlayerState::Playing | PlayerState::Seeking => p.pause(),
@@ -76,7 +84,13 @@ impl MprisHandle {
     pub fn spawn(engine: Arc<Mutex<Weak<Player>>>) -> Option<Self> {
         let cue_start = Arc::new(AtomicU64::new(0));
         let cue_start_thread = Arc::clone(&cue_start);
+        // Current advertised track id + segment length (micros, -1 = unknown),
+        // shared with the seek/set-position callbacks for validation.
+        let current_track_id = Arc::new(Mutex::new(None::<String>));
+        let length_micros = Arc::new(AtomicI64::new(-1));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let track_id_thread = Arc::clone(&current_track_id);
+        let length_thread = Arc::clone(&length_micros);
         std::thread::spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -105,7 +119,7 @@ impl MprisHandle {
                 {
                     let w = engine.clone();
                     player.connect_play(move |_| {
-                        with_engine(&w, toggle_play);
+                        with_engine(&w, play);
                     });
                 }
                 {
@@ -141,6 +155,7 @@ impl MprisHandle {
                 {
                     let w = engine.clone();
                     let cs = Arc::clone(&cue_start_thread);
+                    let len_micros = Arc::clone(&length_thread);
                     player.connect_seek(move |_, offset: Time| {
                         with_engine(&w, |p| {
                             let rate = p
@@ -149,18 +164,37 @@ impl MprisHandle {
                                 .unwrap_or(48_000);
                             let min_frame = cs.load(Ordering::SeqCst) as i64;
                             let cur = p.position_frames() as i64;
-                            let target = cur + offset.as_micros().saturating_mul(rate) / 1_000_000;
-                            p.seek(target.max(min_frame) as u64);
+                            let mut target =
+                                cur + offset.as_micros().saturating_mul(rate) / 1_000_000;
+                            target = target.max(min_frame);
+                            let len = len_micros.load(Ordering::SeqCst);
+                            if len >= 0 {
+                                let max_frame = min_frame + len.saturating_mul(rate) / 1_000_000;
+                                target = target.min(max_frame);
+                            }
+                            p.seek(target as u64);
                         });
                     });
                 }
                 {
                     let w = engine.clone();
                     let cs = Arc::clone(&cue_start_thread);
-                    player.connect_set_position(move |_, _track_id, pos: Time| {
+                    let tid = Arc::clone(&track_id_thread);
+                    let len_micros = Arc::clone(&length_thread);
+                    player.connect_set_position(move |_, track_id, pos: Time| {
+                        // Spec: ignore positions addressed to a stale track.
+                        let current = tid.lock().ok().and_then(|g| g.clone());
+                        if current.as_deref() != Some(track_id.as_str()) {
+                            return;
+                        }
                         with_engine(&w, |p| {
                             let base = cs.load(Ordering::SeqCst);
-                            let target = base + position_to_frames(p, pos.as_micros());
+                            let mut micros = pos.as_micros().max(0);
+                            let len = len_micros.load(Ordering::SeqCst);
+                            if len >= 0 {
+                                micros = micros.min(len);
+                            }
+                            let target = base + position_to_frames(p, micros);
                             p.seek(target);
                         });
                     });
@@ -192,6 +226,9 @@ impl MprisHandle {
                     });
                 });
 
+                let track_id_state = Arc::clone(&track_id_thread);
+                let length_state = Arc::clone(&length_thread);
+                let mut track_seq: u64 = 0;
                 let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<MprisCommand>(32);
                 if ready_tx.send(cmd_tx).is_err() {
                     return;
@@ -215,7 +252,17 @@ impl MprisHandle {
                                         sample_rate,
                                         path,
                                     } => {
+                                        track_seq += 1;
+                                        let tid_string =
+                                            format!("/org/mpris/MediaPlayer2/Track/{track_seq}");
+                                        if let Ok(mut slot) = track_id_state.lock() {
+                                            *slot = Some(tid_string.clone());
+                                        }
                                         let mut builder = Metadata::builder().title(title);
+                                        builder = builder.trackid(
+                                            TrackId::try_from(tid_string)
+                                                .unwrap_or(TrackId::NO_TRACK),
+                                        );
                                         if !artist.is_empty() {
                                             builder = builder.artist([artist]);
                                         }
@@ -225,7 +272,10 @@ impl MprisHandle {
                                         if sample_rate > 0 && duration_frames > 0 {
                                             let micros = (duration_frames as i64) * 1_000_000
                                                 / sample_rate as i64;
+                                            length_state.store(micros, Ordering::SeqCst);
                                             builder = builder.length(Time::from_micros(micros));
+                                        } else {
+                                            length_state.store(-1, Ordering::SeqCst);
                                         }
                                         if !path.is_empty() {
                                             builder = builder.url(path_to_file_uri(&path));

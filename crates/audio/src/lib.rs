@@ -6,7 +6,7 @@ pub mod library;
 pub mod output;
 #[cfg(feature = "alsa")]
 pub mod output_alsa;
-#[cfg(feature = "pulse")]
-pub mod output_pulse;
 #[cfg(feature = "pipewire")]
 pub mod output_pipewire;
+#[cfg(feature = "pulse")]
+pub mod output_pulse;

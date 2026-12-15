@@ -45,7 +45,7 @@ fn make_player(
             );
         }
     }
-    if out_arg.starts_with("pulse:") {
+    if out_arg == "pulse" || out_arg.starts_with("pulse:") {
         #[cfg(feature = "pulse")]
         {
             return Ok(Player::with_factory(
@@ -58,7 +58,10 @@ fn make_player(
             return Err("pulse output needs --features pulse (and libpulse-dev)".into());
         }
     }
-    if let Some(device) = out_arg.strip_prefix("alsa:") {
+    let alsa_device = out_arg
+        .strip_prefix("alsa:")
+        .or_else(|| (out_arg == "alsa").then_some("default"));
+    if let Some(device) = alsa_device {
         #[cfg(feature = "alsa")]
         {
             return Ok(Player::with_factory(
@@ -109,14 +112,31 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    // Probe first file's info (used for the fixed null output's channel
-    // count; the ALSA factory negotiates per track instead).
+    // Probe the first file's info only for fixed outputs (raw/null),
+    // which need its channel count. Factory outputs negotiate per track,
+    // so a bad first file must not abort before the engine's
+    // skip-on-error can do its job.
+    let needs_probe = out_arg.starts_with("raw:")
+        || !(out_arg == "pipewire"
+            || out_arg.starts_with("pipewire:")
+            || out_arg == "pulse"
+            || out_arg.starts_with("pulse:")
+            || out_arg == "alsa"
+            || out_arg.starts_with("alsa:"));
     let info = match SymphoniaDecoder::open(Path::new(&paths[0])) {
         Ok(d) => d.stream_info(),
-        Err(e) => {
+        Err(e) if needs_probe => {
             eprintln!("probe: {e}");
             return ExitCode::FAILURE;
         }
+        Err(_) => muktosur_core::StreamInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            bits_per_sample: 16,
+            replaygain_track_db: None,
+            replaygain_album_db: None,
+            replaygain_peak: None,
+        },
     };
 
     let volume_db: f64 = args

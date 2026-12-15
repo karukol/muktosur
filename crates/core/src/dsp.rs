@@ -203,11 +203,15 @@ impl Biquad {
     }
 
     pub fn magnitude_db(&self, sample_rate: f64, freq_hz: f64) -> f64 {
-        if sample_rate <= 0.0 || freq_hz <= 0.0 {
+        if !sample_rate.is_finite()
+            || !freq_hz.is_finite()
+            || sample_rate <= 0.0
+            || freq_hz <= 0.0
+            || sample_rate * 0.499 < 1.0
+        {
             return 0.0;
         }
-        let w =
-            std::f64::consts::TAU * freq_hz.clamp(1.0, sample_rate * 0.499) / sample_rate;
+        let w = std::f64::consts::TAU * freq_hz.clamp(1.0, sample_rate * 0.499) / sample_rate;
         let (sin_w, cos_w) = w.sin_cos();
         let cos_2w = 2.0 * cos_w * cos_w - 1.0;
         let sin_2w = 2.0 * sin_w * cos_w;
@@ -512,7 +516,8 @@ pub fn parse_autoeq(text: &str) -> Result<Vec<EqBand>, String> {
                 .iter()
                 .position(|t| *t == key)
                 .and_then(|i| tokens.get(i + 1))
-                .and_then(|v| v.parse().ok())
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
                 .unwrap_or(0.0)
         };
         let freq = num_after("Fc");
@@ -549,12 +554,14 @@ fn parse_measured_curve(text: &str) -> Result<Vec<(f64, f64)>, String> {
         if let Some(rest_idx) = lower.find("graphiceq:") {
             let after = &trimmed[rest_idx + "graphiceq:".len()..];
             for entry in after.split(';') {
-                let mut nums = entry
-                    .split_whitespace()
-                    .filter_map(|t| t.parse::<f64>().ok());
-                if let (Some(f), Some(g)) = (nums.next(), nums.next()) {
-                    if f.is_finite() && f > 0.0 && g.is_finite() {
-                        points.push((f, g));
+                // Strict pairing: an unparsable freq token skips the entry
+                // instead of shifting gain values into freq slots.
+                let toks: Vec<&str> = entry.split_whitespace().collect();
+                if toks.len() >= 2 {
+                    if let (Ok(f), Ok(g)) = (toks[0].parse::<f64>(), toks[1].parse::<f64>()) {
+                        if f.is_finite() && f > 0.0 && g.is_finite() {
+                            points.push((f, g));
+                        }
                     }
                 }
             }
@@ -572,6 +579,7 @@ fn parse_measured_curve(text: &str) -> Result<Vec<(f64, f64)>, String> {
     let mut raw_col: Option<usize> = None;
     let mut target_col: Option<usize> = None;
     let mut saw_header = false;
+    let mut header_cols = 0usize;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -603,10 +611,15 @@ fn parse_measured_curve(text: &str) -> Result<Vec<(f64, f64)>, String> {
                     }
                 }
                 saw_header = true;
+                header_cols = cols.len();
             }
             continue;
         }
-        let Ok(freq) = cols.get(freq_col).and_then(|s| s.parse::<f64>().ok()).ok_or(()) else {
+        let Ok(freq) = cols
+            .get(freq_col)
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or(())
+        else {
             continue;
         };
         if !freq.is_finite() || freq <= 0.0 {
@@ -632,6 +645,18 @@ fn parse_measured_curve(text: &str) -> Result<Vec<(f64, f64)>, String> {
         }
     }
 
+    if saw_header
+        && header_cols > 2
+        && eq_col.is_none()
+        && !(raw_col.is_some() && target_col.is_some())
+    {
+        // Unrecognized multi-column header: falling back to column 1 would
+        // silently use the raw response (~100 dB) as the correction curve.
+        return Err(
+            "unrecognized curve header: expected frequency + equalization/gain              (or raw + target) columns"
+                .to_string(),
+        );
+    }
     if points.len() < 2 {
         return Err("no EQ filters or target curve points found in AutoEq profile".to_string());
     }
@@ -670,24 +695,32 @@ pub fn fit_curve_to_bands(points: &[(f64, f64)]) -> Vec<EqBand> {
     const FIT_Q: f64 = 2.0;
     const FIT_SR: f64 = 48_000.0;
 
-    if points.is_empty() {
+    // Defensive copy: callers may pass unsorted/non-finite points; the
+    // range math below must not assume `points[0]`/`last` are min/max.
+    let mut pts: Vec<(f64, f64)> = points
+        .iter()
+        .copied()
+        .filter(|(f, g)| f.is_finite() && *f > 0.0 && g.is_finite())
+        .collect();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if pts.is_empty() {
         return Vec::new();
     }
-    let min_f = points[0].0 * 0.85;
-    let max_f = points[points.len() - 1].0 * 1.15;
+    let min_f = pts[0].0 * 0.85;
+    let max_f = pts[pts.len() - 1].0 * 1.15;
     let freqs: Vec<f64> = CENTERS
         .iter()
         .copied()
         .filter(|&f| f >= min_f && f <= max_f)
         .collect();
-    let freqs = if freqs.is_empty() {
-        CENTERS.to_vec()
-    } else {
-        freqs
-    };
+    if freqs.is_empty() {
+        // No ISO center inside the measured range: inventing bands at
+        // unrelated frequencies would apply someone else's correction.
+        return Vec::new();
+    }
     let targets: Vec<f64> = freqs
         .iter()
-        .map(|&f| eval_curve_log(points, f).clamp(-24.0, 24.0))
+        .map(|&f| eval_curve_log(&pts, f).clamp(-24.0, 24.0))
         .collect();
     let mut gains = vec![0.0f64; freqs.len()];
 
@@ -975,5 +1008,59 @@ mod tests {
                 assert!(y.is_finite() && y.abs() <= 2.0, "unstable output {y}");
             }
         }
+    }
+
+    #[test]
+    fn fit_curve_narrow_range_invents_no_bands() {
+        // 20-22 kHz only: no ISO center in range -> no bands at all.
+        let pts = vec![(20_000.0, -6.0), (21_000.0, -6.0), (22_000.0, -6.0)];
+        assert!(fit_curve_to_bands(&pts).is_empty());
+    }
+
+    #[test]
+    fn fit_curve_unsorted_input_matches_sorted() {
+        let sorted = vec![
+            (100.0, 2.0),
+            (250.0, 1.0),
+            (1000.0, -2.0),
+            (4000.0, 1.0),
+            (12000.0, -1.0),
+        ];
+        let mut shuffled = sorted.clone();
+        shuffled.reverse();
+        shuffled.push((f64::NAN, 5.0));
+        shuffled.push((500.0, f64::INFINITY));
+        assert_eq!(fit_curve_to_bands(&shuffled), fit_curve_to_bands(&sorted));
+    }
+
+    #[test]
+    fn autoeq_parametric_rejects_nan() {
+        let text = "Preamp: -3 dB\nFilter 1: ON PK Fc NaN Hz Gain -4 dB Q 2\n\
+                    Filter 2: ON PK Fc 1000 Hz Gain NaN dB Q 2\n\
+                    Filter 3: ON PK Fc 250 Hz Gain 3 dB Q 1.4\n";
+        let bands = parse_autoeq(text).unwrap();
+        // NaN-frequency band dropped; NaN gain neutralizes to 0 dB (identity).
+        assert_eq!(bands.len(), 2);
+        assert!(bands
+            .iter()
+            .all(|b| b.freq_hz.is_finite() && b.gain_db.is_finite() && b.q.is_finite()));
+        assert_eq!(bands[0].freq_hz, 1000.0);
+        assert_eq!(bands[0].gain_db, 0.0);
+        assert_eq!(bands[1].freq_hz, 250.0);
+    }
+
+    #[test]
+    fn measured_curve_unrecognized_header_errors() {
+        let text = "frequency,foo,bar\n100,90,1\n1000,85,2\n10000,80,3\n";
+        assert!(parse_autoeq(text).is_err());
+    }
+
+    #[test]
+    fn magnitude_db_never_panics_on_bad_inputs() {
+        let b = Biquad::peaking(48_000.0, 1000.0, 1.0, 3.0);
+        assert_eq!(b.magnitude_db(f64::NAN, 1000.0), 0.0);
+        assert_eq!(b.magnitude_db(48_000.0, f64::NAN), 0.0);
+        assert_eq!(b.magnitude_db(1.0, 0.5), 0.0);
+        assert!(b.magnitude_db(48_000.0, 1000.0).is_finite());
     }
 }

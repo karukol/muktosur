@@ -1,7 +1,7 @@
 #![cfg(feature = "alsa")]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use muktosur_core::StreamInfo;
 
 struct LoopbackFactory {
     device: String,
+    opens: Arc<AtomicU64>,
 }
 
 impl OutputFactory for LoopbackFactory {
@@ -21,7 +22,13 @@ impl OutputFactory for LoopbackFactory {
         &mut self,
         info: StreamInfo,
     ) -> muktosur_audio::output::Result<Box<dyn muktosur_audio::output::Output>> {
-        Ok(Box::new(AlsaOutput::open(&self.device, info)?))
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        // No ReserveDevice1 side-effects on the loopback card.
+        Ok(Box::new(AlsaOutput::open_with_reservation(
+            &self.device,
+            info,
+            None,
+        )?))
     }
 }
 
@@ -101,8 +108,10 @@ fn open_capture(device: &str) -> PCM {
 #[test]
 #[ignore = "needs snd-aloop (sudo modprobe snd-aloop)"]
 fn snd_aloop_bit_perfect_gapless_capture() {
-    let card = find_loopback_card()
-        .expect("snd-aloop card not found in /proc/asound/cards; run: sudo modprobe snd-aloop");
+    let Some(card) = find_loopback_card() else {
+        eprintln!("skipping: snd-aloop not loaded (sudo modprobe snd-aloop)");
+        return;
+    };
     let playback_dev = format!("hw:{card},0,0");
     let capture_dev = format!("hw:{card},1,0");
 
@@ -166,9 +175,11 @@ fn snd_aloop_bit_perfect_gapless_capture() {
         captured
     });
 
+    let opens = Arc::new(AtomicU64::new(0));
     let player = Player::with_factory(
         Box::new(LoopbackFactory {
             device: playback_dev,
+            opens: Arc::clone(&opens),
         }),
         PlayerConfig {
             fades_enabled: false,
@@ -176,14 +187,17 @@ fn snd_aloop_bit_perfect_gapless_capture() {
         },
     );
     player.play_queue(vec![t1.clone(), t2.clone()]);
-    assert!(
-        player.wait_for_state(PlayerState::Ended, Duration::from_secs(20)),
-        "loopback playback failed: {:?}",
-        player.last_error()
+    let ended = player.wait_for_state(PlayerState::Ended, Duration::from_secs(20));
+    // Always release the capture thread, even when the assert below fails.
+    stop_cap.store(true, Ordering::SeqCst);
+    assert!(ended, "loopback playback failed: {:?}", player.last_error());
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        1,
+        "gapless same-format tracks must not reopen the output"
     );
     std::thread::sleep(Duration::from_millis(200));
     player.shutdown();
-    stop_cap.store(true, Ordering::SeqCst);
 
     let captured = cap_handle.join().expect("capture thread");
     std::fs::remove_file(&t1).ok();
