@@ -118,7 +118,12 @@ impl MprisHandle {
                 Err(_) => return,
             };
             runtime.block_on(async move {
-                let player = match MprisPlayer::builder("Muktosur")
+                // Flatpak's D-Bus proxy only auto-allows MPRIS names derived
+                // from the app id; the sandbox sets MUKTOSUR_MPRIS_NAME to
+                // the app id so org.mpris.MediaPlayer2.<appid> is ownable.
+                let mpris_name = std::env::var("MUKTOSUR_MPRIS_NAME")
+                    .unwrap_or_else(|_| "Muktosur".to_string());
+                let player = match MprisPlayer::builder(&mpris_name)
                     .can_play(true)
                     .can_pause(true)
                     .can_seek(true)
@@ -132,8 +137,16 @@ impl MprisHandle {
                     .await
                 {
                     Ok(p) => p,
-                    Err(_) => return,
+                    Err(e) => {
+                        eprintln!("muktosur: MPRIS init failed ({e}); continuing without MPRIS");
+                        return;
+                    }
                 };
+                eprintln!(
+                    "muktosur: MPRIS player ready as org.mpris.MediaPlayer2.{mpris_name} \
+                     (DBUS_SESSION_BUS_ADDRESS={:?})",
+                    std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default()
+                );
                 let _ = player.set_identity("Muktosur").await;
 
                 {

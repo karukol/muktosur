@@ -10,3 +10,11 @@ version = "0.1.0"
 
 [profile.release]
 lto = "thin"
+
+# zbus's pipelined D-Bus handshake (AUTH+NEGOTIATE_UNIX_FD+BEGIN in one
+# write) is dropped by xdg-dbus-proxy (Flatpak), breaking every zbus
+# connection inside sandboxes. The vendored copy stages the handshake
+# writes (AUTH, await OK, NEGOTIATE_UNIX_FD, await reply, BEGIN+Hello).
+# See vendor/zbus/src/connection/handshake/client.rs in `perform`.
+[patch.crates-io]
+zbus = { path = "vendor/zbus" }
