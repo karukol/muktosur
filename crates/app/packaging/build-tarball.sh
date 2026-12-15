@@ -63,12 +63,16 @@ cp "$OUT/stage-out/muktosur" "$STAGE/bin/muktosur"
 chmod +x "$STAGE/bin/muktosur"
 
 # Bundle every collected library except the glibc core set, which must
-# come from the host loader (bundling libc causes subtle mismatches).
+# come from the host loader (bundling libc causes subtle mismatches), and
+# except the glib stack: any host with GTK 4.6+ ships glib >= 2.72, glib
+# is backward compatible, and host dlopen'd modules (IM, GIO) must match
+# the host glib rather than our bundled older one.
 for lib in "$OUT/stage-out/libs"/*.so*; do
     [ -e "$lib" ] || continue
     case "$(basename "$lib")" in
         libc.so.*|ld-linux*.so*|libpthread.so.*|libdl.so.*|libm.so.*|\
-        librt.so.*|libutil.so.*|libresolv.so.*|libgcc_s.so.*)
+        librt.so.*|libutil.so.*|libresolv.so.*|libgcc_s.so.*|\
+        libglib-2.0.so.*|libgobject-2.0.so.*|libgio-2.0.so.*|libgmodule-2.0.so.*)
             continue ;;
     esac
     cp -L "$lib" "$STAGE/lib/"
@@ -112,6 +116,11 @@ if [ -d "$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
         export GDK_PIXBUF_MODULE_FILE="$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
 fi
 export XDG_DATA_DIRS="$DIR/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
+# Prefer bundled GIO modules (host ones may expect a newer glib than the
+# bundled one); IM modules are unnecessary for a music player and host
+# ones can mismatch the bundled glib the same way.
+[ -d "$DIR/lib/gio/modules" ] && export GIO_MODULE_DIR="$DIR/lib/gio/modules"
+export GTK_IM_MODULE=""
 exec "$DIR/bin/muktosur" "$@"
 LAUNCHER
 chmod +x "$STAGE/run.sh"
@@ -121,9 +130,9 @@ Muktosur universal bundle (x86_64 Linux)
 
 Run:  ./run.sh [audio files...]
 
-The binary and all required libraries are bundled; only a C library
-(glibc >= 2.35), a D-Bus session, and an audio stack (ALSA / PulseAudio /
-PipeWire) from the host are needed. For desktop integration, copy
+The binary and most libraries are bundled; the host provides glibc
+(>= 2.35), GLib >= 2.72 (present on any GTK 4 desktop), a D-Bus session,
+and an audio stack (ALSA / PulseAudio / PipeWire). For desktop integration, copy
 share/applications/*.desktop and share/icons into ~/.local/share/.
 README
 tar -cJf "$OUT/muktosur-$VERSION-x86_64.tar.xz" -C "$OUT" "muktosur-$VERSION-x86_64"

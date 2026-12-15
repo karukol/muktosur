@@ -535,3 +535,8 @@ reopen-correctness cluster; all fixed here:
 - Verified: `ldd` fully resolves inside a pristine ubuntu:22.04
   container, and the binary launches there up to GTK display init.
   Output lands in `target/dist/` (git-excluded, built on demand).
+- Bundle refinement: libraries are collected inside the build container
+  (host-side copying silently missed version-skewed libs); the glib
+  stack is intentionally not bundled (host glib >= 2.72 on any GTK 4
+  desktop; avoids host dlopen module mismatches), verified resolving
+  in a pristine jammy container with only host glib added.
