@@ -15,12 +15,12 @@ use gtk4::{
     FilterChange, FilterListModel, GestureClick, Image, Label, MenuButton, Notebook, Orientation,
     Overflow, Overlay, PolicyType, PopoverMenu, Scale, ScrolledWindow, SearchEntry,
     SignalListItemFactory, SingleSelection, SizeGroup, SizeGroupMode, SortListModel, SpinButton,
-    StringList, Window,
+    StringList, ToggleButton, Window,
 };
 #[cfg(feature = "gtk4-modern")]
 use gtk4::{FileDialog, ListScrollFlags};
 use muktosur_audio::decode::{read_metadata, write_metadata, TagUpdate};
-use muktosur_audio::engine::{Player, PlayerConfig, PlayerState};
+use muktosur_audio::engine::{Player, PlayerConfig, PlayerState, RepeatMode};
 use muktosur_audio::output::DualOutputFactory;
 use muktosur_core::dsp::{CrossfeedConfig, EqBand, EqBandKind, ReplayGainMode};
 use muktosur_core::StreamInfo;
@@ -323,6 +323,12 @@ scrollbar slider {
     min-width: 8px;
     min-height: 8px;
 }
+togglebutton:checked {
+    background: alpha(@accent, 0.28);
+}
+button.toggle-on {
+    background: alpha(@accent, 0.28);
+}
 "#;
 
 fn make_player(config: &Config) -> ArcPlayer {
@@ -442,6 +448,10 @@ struct App {
     last_save: Instant,
     last_index: Option<usize>,
     mpris_index: Option<usize>,
+    mpris_repeat: RepeatMode,
+    mpris_shuffle: bool,
+    shuffle_btn: ToggleButton,
+    repeat_btn: Button,
     last_state: PlayerState,
     next_playlist_id: u64,
     cover_pic: gtk4::Picture,
@@ -892,6 +902,7 @@ fn build_row_context_menu() -> gtk4::gio::Menu {
     let menu = gtk4::gio::Menu::new();
     let sec1 = gtk4::gio::Menu::new();
     sec1.append(Some("Play"), Some("win.play-selected"));
+    sec1.append(Some("Play Next"), Some("win.queue-next"));
     sec1.append(Some("Edit Track Tags…"), Some("win.edit-tags"));
     sec1.append(Some("Remove from Playlist"), Some("win.remove-selected"));
     menu.append_section(None, &sec1);
@@ -1185,6 +1196,28 @@ impl App {
             }
         }
         self.dirty = true;
+    }
+
+    /// "Play Next" for the selected row: queue it in the playing
+    /// playlist, or start playback from it in a foreign playlist.
+    fn queue_selected_next(&mut self) {
+        let idx = self.active_idx();
+        let Some(pid) = self.playlists.get(idx).map(|p| p.id) else {
+            return;
+        };
+        let Some(full) = self.selected_full_index(idx) else {
+            return;
+        };
+        if self.playing_playlist_id == Some(pid) {
+            if let Some(p) = &self.player {
+                p.queue_next(full);
+            }
+        } else {
+            let pos = self.playlists[idx].selection.selected();
+            if pos != gtk4::INVALID_LIST_POSITION {
+                self.play_track_at(pid, pos);
+            }
+        }
     }
 
     fn play_selected_in_active(&mut self) {
@@ -1613,6 +1646,22 @@ impl App {
             )
         };
 
+        let mut state_text = state_text;
+        if let Some(p) = &self.player {
+            let mut modes: Vec<&str> = Vec::new();
+            if p.shuffle() {
+                modes.push("Shuffle");
+            }
+            match p.repeat_mode() {
+                RepeatMode::All => modes.push("Repeat All"),
+                RepeatMode::One => modes.push("Repeat One"),
+                RepeatMode::Off => {}
+            }
+            if !modes.is_empty() {
+                state_text.push_str(" \u{2022} ");
+                state_text.push_str(&modes.join(" \u{2022} "));
+            }
+        }
         if self.status_badge.text() != badge_text {
             self.status_badge.set_text(badge_text);
         }
@@ -1805,6 +1854,38 @@ impl App {
                 self.volume_adj.set_value(pv);
                 self.sync_volume_widgets(pv);
                 self.dirty = true;
+            }
+            // Sync shuffle/repeat widgets + MPRIS mirrors from engine state
+            // (MPRIS clients may have changed them).
+            let sh = player.shuffle();
+            if self.shuffle_btn.is_active() != sh {
+                self.shuffle_btn.set_active(sh);
+            }
+            let rm = player.repeat_mode();
+            let (rep_icon, rep_on) = match rm {
+                RepeatMode::Off => ("media-playlist-repeat-symbolic", false),
+                RepeatMode::All => ("media-playlist-repeat-symbolic", true),
+                RepeatMode::One => ("media-playlist-repeat-song-symbolic", true),
+            };
+            if self.repeat_btn.icon_name().as_deref() != Some(rep_icon) {
+                self.repeat_btn.set_icon_name(rep_icon);
+            }
+            if rep_on {
+                if !self.repeat_btn.has_css_class("toggle-on") {
+                    self.repeat_btn.add_css_class("toggle-on");
+                }
+            } else if self.repeat_btn.has_css_class("toggle-on") {
+                self.repeat_btn.remove_css_class("toggle-on");
+            }
+            if let Some(m) = &self.mpris {
+                if self.mpris_repeat != rm {
+                    m.set_loop_status(rm);
+                    self.mpris_repeat = rm;
+                }
+                if self.mpris_shuffle != sh {
+                    m.set_shuffle(sh);
+                    self.mpris_shuffle = sh;
+                }
             }
 
             let track_obj = cur_idx.and_then(|i| self.current_track_object(i));
@@ -3610,8 +3691,23 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     vol_box.append(&volume_scale);
     vol_box.append(&vol_db_btn);
 
+    let mode_box = GtkBox::new(Orientation::Horizontal, 4);
+    mode_box.set_valign(gtk4::Align::Center);
+    let shuffle_btn = ToggleButton::new();
+    shuffle_btn.set_icon_name("media-playlist-shuffle-symbolic");
+    shuffle_btn.add_css_class("flat");
+    shuffle_btn.set_tooltip_text(Some("Shuffle playback order"));
+    let repeat_btn = Button::from_icon_name("media-playlist-repeat-symbolic");
+    repeat_btn.add_css_class("flat");
+    repeat_btn.set_tooltip_text(Some(
+        "Repeat: Off \u{2192} All \u{2192} One (click to cycle)",
+    ));
+    mode_box.append(&shuffle_btn);
+    mode_box.append(&repeat_btn);
+
     strip.append(&cover_frame);
     strip.append(&strip_mid);
+    strip.append(&mode_box);
     strip.append(&vol_box);
     vbox.append(&strip);
 
@@ -3680,6 +3776,10 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         last_save: Instant::now(),
         last_index: None,
         mpris_index: None,
+        mpris_repeat: RepeatMode::Off,
+        mpris_shuffle: false,
+        shuffle_btn: shuffle_btn.clone(),
+        repeat_btn: repeat_btn.clone(),
         last_state: PlayerState::Stopped,
         next_playlist_id: 0,
         cover_pic: cover_pic.clone(),
@@ -3815,6 +3915,13 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         {
             let rc2 = rc.clone();
             add_win_action(
+                "queue-next",
+                Box::new(move || rc2.borrow_mut().queue_selected_next()),
+            );
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
                 "remove-selected",
                 Box::new(move || rc2.borrow_mut().remove_selected()),
             );
@@ -3867,6 +3974,31 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
     {
         let rc2 = rc.clone();
         vol_btn.connect_clicked(move |_| rc2.borrow_mut().toggle_mute());
+    }
+    {
+        let rc2 = rc.clone();
+        shuffle_btn.connect_toggled(move |b| {
+            if let Ok(app) = rc2.try_borrow() {
+                if let Some(p) = &app.player {
+                    p.set_shuffle(b.is_active());
+                }
+            }
+        });
+    }
+    {
+        let rc2 = rc.clone();
+        repeat_btn.connect_clicked(move |_| {
+            if let Ok(app) = rc2.try_borrow() {
+                if let Some(p) = &app.player {
+                    let next = match p.repeat_mode() {
+                        RepeatMode::Off => RepeatMode::All,
+                        RepeatMode::All => RepeatMode::One,
+                        RepeatMode::One => RepeatMode::Off,
+                    };
+                    p.set_repeat(next);
+                }
+            }
+        });
     }
     {
         let adj = volume_adj.clone();

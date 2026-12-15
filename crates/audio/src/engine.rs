@@ -191,6 +191,32 @@ struct FormatTransition {
     rg_gain: f64,
 }
 
+/// Queue repeat behaviour at end-of-queue / end-of-track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    fn to_u8(self) -> u8 {
+        match self {
+            RepeatMode::Off => 0,
+            RepeatMode::All => 1,
+            RepeatMode::One => 2,
+        }
+    }
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => RepeatMode::All,
+            2 => RepeatMode::One,
+            _ => RepeatMode::Off,
+        }
+    }
+}
+
 struct Shared {
     state: AtomicU8,
     paused: AtomicBool,
@@ -223,6 +249,9 @@ struct Shared {
     play_generation: AtomicU64,
     eq_config: Mutex<(Vec<EqBand>, Option<CrossfeedConfig>)>,
     eq_generation: AtomicU64,
+    repeat_mode: AtomicU8,
+    shuffle: AtomicBool,
+    up_next_count: AtomicU64,
     fades_enabled: bool,
     fade_ms: u32,
 }
@@ -259,6 +288,9 @@ impl Shared {
             play_generation: AtomicU64::new(0),
             eq_config: Mutex::new((Vec::new(), None)),
             eq_generation: AtomicU64::new(0),
+            repeat_mode: AtomicU8::new(0),
+            shuffle: AtomicBool::new(false),
+            up_next_count: AtomicU64::new(0),
             fades_enabled,
             fade_ms,
         }
@@ -365,6 +397,11 @@ enum PlayerCommand {
     Prev,
     Restart,
     SetVolumeDb(f64),
+    SetRepeat(RepeatMode),
+    SetShuffle(bool),
+    /// Append a queue index to the up-next list (played at next advance).
+    QueueNext(usize),
+    ClearUpNext,
     SetReplayGain(ReplayGainMode, f64),
     SetEq(Vec<EqBand>),
     SetCrossfeed(Option<CrossfeedConfig>),
@@ -1896,6 +1933,106 @@ fn start_track_inner(
     epoch
 }
 
+fn shuffled_indices(len: usize, start: usize, rng: &mut u64) -> Vec<usize> {
+    if *rng == 0 {
+        *rng = 0x9E37_79B9_7F4A_7C15;
+    }
+    let start = if len == 0 { 0 } else { start.min(len - 1) };
+    let mut rest: Vec<usize> = (0..len).filter(|&i| i != start).collect();
+    let mut seed = *rng;
+    for i in (1..rest.len()).rev() {
+        // xorshift64*
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        let j = ((seed.wrapping_mul(0x2545F4914F6CDD1D) % (i as u64 + 1)) as usize).min(i);
+        rest.swap(i, j);
+    }
+    *rng = seed;
+    let mut out = Vec::with_capacity(len);
+    if len > 0 {
+        out.push(start);
+        out.extend(rest);
+    }
+    out
+}
+
+fn build_order(len: usize, start: usize, shuffle: bool, rng: &mut u64) -> (Vec<usize>, usize) {
+    let start = if len == 0 { 0 } else { start.min(len - 1) };
+    if shuffle {
+        (shuffled_indices(len, start, rng), 0)
+    } else {
+        ((0..len).collect(), start)
+    }
+}
+
+fn sync_up_next_count(shared: &Shared, up_next: &VecDeque<usize>) {
+    shared
+        .up_next_count
+        .store(up_next.len() as u64, Ordering::SeqCst);
+}
+
+/// Next queue index on advance: up-next first (leaving `order_pos` at the
+/// resume point), else the next entry in playback order, wrapping only
+/// for Repeat-All (reshuffling on wrap when shuffle is on).
+#[allow(clippy::ptr_arg)] // wrap-around reshuffle reassigns the Vec
+fn compute_advance(
+    shared: &Shared,
+    order: &mut Vec<usize>,
+    order_pos: &mut usize,
+    up_next: &mut VecDeque<usize>,
+    in_up_next: &mut bool,
+    rng: &mut u64,
+) -> Option<usize> {
+    if let Some(idx) = up_next.pop_front() {
+        sync_up_next_count(shared, up_next);
+        *in_up_next = true;
+        // If the queued track is also next in order, consume it as the
+        // order step so it is not played twice in a row on resume.
+        if *order_pos + 1 < order.len() && order[*order_pos + 1] == idx {
+            *order_pos += 1;
+        }
+        return Some(idx);
+    }
+    *in_up_next = false;
+    if order.is_empty() {
+        return None;
+    }
+    if *order_pos + 1 < order.len() {
+        *order_pos += 1;
+        return Some(order[*order_pos]);
+    }
+    if shared.repeat_mode.load(Ordering::SeqCst) == RepeatMode::All.to_u8() {
+        if shared.shuffle.load(Ordering::SeqCst) {
+            let len = order.len();
+            *order = shuffled_indices(len, 0, rng);
+        }
+        *order_pos = 0;
+        return Some(order[0]);
+    }
+    None
+}
+
+/// Previous queue index: clears any up-next diversion and steps back in
+/// playback order. `None` at the order start (caller restarts the track).
+fn compute_prev(
+    shared: &Shared,
+    order: &mut [usize],
+    order_pos: &mut usize,
+    up_next: &mut VecDeque<usize>,
+    in_up_next: &mut bool,
+) -> Option<usize> {
+    *in_up_next = false;
+    up_next.clear();
+    sync_up_next_count(shared, up_next);
+    if *order_pos > 0 && !order.is_empty() && *order_pos < order.len() {
+        *order_pos -= 1;
+        Some(order[*order_pos])
+    } else {
+        None
+    }
+}
+
 fn controller_thread(
     ui_rx: crossbeam_channel::Receiver<PlayerCommand>,
     dec_tx: crossbeam_channel::Sender<DecodeCommand>,
@@ -1910,6 +2047,14 @@ fn controller_thread(
     let mut current_idx: usize = 0;
     let mut current_epoch: u64 = 0;
     let mut track_active = false;
+    let mut order: Vec<usize> = Vec::new();
+    let mut order_pos: usize = 0;
+    let mut up_next: VecDeque<usize> = VecDeque::new();
+    let mut in_up_next = false;
+    let mut rng_state: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
 
     macro_rules! handle_decode_event {
         ($evt:expr) => {
@@ -1925,9 +2070,21 @@ fn controller_thread(
                 }
                 DecodeEvent::Failed { msg, epoch } => {
                     if epoch == current_epoch {
-                        if state != PlayerState::Stopped && current_idx + 1 < queue.len() {
+                        let target = if state != PlayerState::Stopped && !queue.is_empty() {
+                            compute_advance(
+                                &shared,
+                                &mut order,
+                                &mut order_pos,
+                                &mut up_next,
+                                &mut in_up_next,
+                                &mut rng_state,
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(idx) = target {
                             eprintln!("player: {msg} (skipping failed track {})", current_idx + 1);
-                            current_idx += 1;
+                            current_idx = idx;
                             if state == PlayerState::Playing && track_active {
                                 shared.playback_finished.store(false, Ordering::SeqCst);
                                 shared.gapless_loading.store(true, Ordering::SeqCst);
@@ -1979,17 +2136,45 @@ fn controller_thread(
                     }
                 }
                 DecodeEvent::Ended { epoch } => {
-                    if epoch == current_epoch && current_idx + 1 < queue.len() {
-                        current_idx += 1;
-                        shared.playback_finished.store(false, Ordering::SeqCst);
-                        shared.gapless_loading.store(true, Ordering::SeqCst);
-                        let _ = dec_tx.send(DecodeCommand::LoadGapless {
-                            path: queue[current_idx].path.clone(),
-                            index: current_idx,
-                            epoch: current_epoch,
-                            start: queue[current_idx].start,
-                            end: queue[current_idx].end,
-                        });
+                    if epoch == current_epoch && !queue.is_empty() {
+                        if shared.repeat_mode.load(Ordering::SeqCst) == RepeatMode::One.to_u8() {
+                            // Restart this track in place: epoch bump + seek
+                            // to its start (output flush handshake cleans the
+                            // ring; same output, no reopen).
+                            let start = queue[current_idx].start.unwrap_or(0);
+                            shared.playback_finished.store(false, Ordering::SeqCst);
+                            shared.decode_eof.store(false, Ordering::SeqCst);
+                            shared.gapless_loading.store(false, Ordering::SeqCst);
+                            shared.seek_target.store(start, Ordering::SeqCst);
+                            current_epoch = shared.bump_epoch();
+                            if let Ok(mut slot) = shared.current_info.lock() {
+                                if let Some((_, info)) = *slot {
+                                    *slot = Some((current_epoch, info));
+                                }
+                            }
+                            let _ = dec_tx.send(DecodeCommand::Seek {
+                                frames: start,
+                                epoch: current_epoch,
+                            });
+                        } else if let Some(idx) = compute_advance(
+                            &shared,
+                            &mut order,
+                            &mut order_pos,
+                            &mut up_next,
+                            &mut in_up_next,
+                            &mut rng_state,
+                        ) {
+                            current_idx = idx;
+                            shared.playback_finished.store(false, Ordering::SeqCst);
+                            shared.gapless_loading.store(true, Ordering::SeqCst);
+                            let _ = dec_tx.send(DecodeCommand::LoadGapless {
+                                path: queue[current_idx].path.clone(),
+                                index: current_idx,
+                                epoch: current_epoch,
+                                start: queue[current_idx].start,
+                                end: queue[current_idx].end,
+                            });
+                        }
                     }
                 }
             }
@@ -2005,6 +2190,15 @@ fn controller_thread(
                         queue.clear();
                         queue.push(QueueItem::from(path));
                         current_idx = 0;
+                            (order, order_pos) = build_order(
+                                queue.len(),
+                                current_idx,
+                                shared.shuffle.load(Ordering::SeqCst),
+                                &mut rng_state,
+                            );
+                            up_next.clear();
+                            in_up_next = false;
+                            sync_up_next_count(&shared, &up_next);
                         track_active = false;
                         current_epoch = start_track(&shared, &dec_tx, queue[0].clone(), 0);
                         state = PlayerState::Playing;
@@ -2014,6 +2208,15 @@ fn controller_thread(
                             shared.clear_last_error();
                             queue = paths;
                             current_idx = 0;
+                            (order, order_pos) = build_order(
+                                queue.len(),
+                                current_idx,
+                                shared.shuffle.load(Ordering::SeqCst),
+                                &mut rng_state,
+                            );
+                            up_next.clear();
+                            in_up_next = false;
+                            sync_up_next_count(&shared, &up_next);
                             track_active = false;
                             current_epoch = start_track(&shared, &dec_tx, queue[0].clone(), 0);
                             state = PlayerState::Playing;
@@ -2027,6 +2230,15 @@ fn controller_thread(
                             shared.clear_last_error();
                             queue = paths;
                             current_idx = index;
+                            (order, order_pos) = build_order(
+                                queue.len(),
+                                current_idx,
+                                shared.shuffle.load(Ordering::SeqCst),
+                                &mut rng_state,
+                            );
+                            up_next.clear();
+                            in_up_next = false;
+                            sync_up_next_count(&shared, &up_next);
                             track_active = false;
                             shared.playback_finished.store(false, Ordering::SeqCst);
                             shared.decode_eof.store(false, Ordering::SeqCst);
@@ -2055,6 +2267,15 @@ fn controller_thread(
                             queue = paths;
                             current_idx = index;
                             shared.current_index.store(index as u64, Ordering::SeqCst);
+                            (order, order_pos) = build_order(
+                                queue.len(),
+                                current_idx,
+                                shared.shuffle.load(Ordering::SeqCst),
+                                &mut rng_state,
+                            );
+                            up_next.clear();
+                            in_up_next = false;
+                            sync_up_next_count(&shared, &up_next);
                             if delta != 0 {
                                 if let Ok(mut q) = shared.boundaries.lock() {
                                     for b in q.iter_mut() {
@@ -2069,6 +2290,15 @@ fn controller_thread(
                             shared.clear_last_error();
                             queue = paths;
                             current_idx = index;
+                            (order, order_pos) = build_order(
+                                queue.len(),
+                                current_idx,
+                                shared.shuffle.load(Ordering::SeqCst),
+                                &mut rng_state,
+                            );
+                            up_next.clear();
+                            in_up_next = false;
+                            sync_up_next_count(&shared, &up_next);
                             track_active = false;
                             current_epoch = start_track(&shared, &dec_tx, queue[index].clone(), index);
                             state = PlayerState::Playing;
@@ -2088,20 +2318,47 @@ fn controller_thread(
                         }
                     }
                     Ok(PlayerCommand::Next) => {
-                        if current_idx + 1 < queue.len() {
-                            shared.clear_last_error();
-                            current_idx += 1;
-                            track_active = false;
-                            current_epoch = start_track(&shared, &dec_tx, queue[current_idx].clone(), current_idx);
-                            state = PlayerState::Playing;
+                        if !queue.is_empty() {
+                            if let Some(idx) = compute_advance(
+                                &shared,
+                                &mut order,
+                                &mut order_pos,
+                                &mut up_next,
+                                &mut in_up_next,
+                                &mut rng_state,
+                            ) {
+                                shared.clear_last_error();
+                                current_idx = idx;
+                                track_active = false;
+                                current_epoch = start_track(
+                                    &shared,
+                                    &dec_tx,
+                                    queue[current_idx].clone(),
+                                    current_idx,
+                                );
+                                state = PlayerState::Playing;
+                            }
                         }
                     }
                     Ok(PlayerCommand::Prev) => {
                         if !queue.is_empty() {
                             shared.clear_last_error();
-                            current_idx = current_idx.saturating_sub(1);
+                            let target = compute_prev(
+                                &shared,
+                                &mut order,
+                                &mut order_pos,
+                                &mut up_next,
+                                &mut in_up_next,
+                            )
+                            .unwrap_or(current_idx);
+                            current_idx = target;
                             track_active = false;
-                            current_epoch = start_track(&shared, &dec_tx, queue[current_idx].clone(), current_idx);
+                            current_epoch = start_track(
+                                &shared,
+                                &dec_tx,
+                                queue[current_idx].clone(),
+                                current_idx,
+                            );
                             state = PlayerState::Playing;
                         }
                     }
@@ -2154,12 +2411,43 @@ fn controller_thread(
                         let _ = dec_tx.send(DecodeCommand::SetPaused(false));
                         let _ = dec_tx.send(DecodeCommand::Stop { epoch: current_epoch });
                         shared.current_index.store(u64::MAX, Ordering::SeqCst);
+                        up_next.clear();
+                        in_up_next = false;
+                        sync_up_next_count(&shared, &up_next);
                         state = PlayerState::Stopped;
                     }
                     Ok(PlayerCommand::SetVolumeDb(db)) => {
                         shared
                             .volume_target_db_bits
                             .store(db.to_bits(), Ordering::SeqCst);
+                    }
+                    Ok(PlayerCommand::SetRepeat(mode)) => {
+                        shared.repeat_mode.store(mode.to_u8(), Ordering::SeqCst);
+                    }
+                    Ok(PlayerCommand::SetShuffle(on)) => {
+                        shared.shuffle.store(on, Ordering::SeqCst);
+                        if !queue.is_empty() {
+                            // Rebuild around the resume point: the interrupted
+                            // queue track while an up-next diversion plays,
+                            // else the current track.
+                            let anchor = if in_up_next && order_pos < order.len() {
+                                order[order_pos]
+                            } else {
+                                current_idx.min(queue.len() - 1)
+                            };
+                            (order, order_pos) =
+                                build_order(queue.len(), anchor, on, &mut rng_state);
+                        }
+                    }
+                    Ok(PlayerCommand::QueueNext(idx)) => {
+                        if idx < queue.len() {
+                            up_next.push_back(idx);
+                            sync_up_next_count(&shared, &up_next);
+                        }
+                    }
+                    Ok(PlayerCommand::ClearUpNext) => {
+                        up_next.clear();
+                        sync_up_next_count(&shared, &up_next);
                     }
                     Ok(PlayerCommand::SetReplayGain(mode, preamp_db)) => {
                         if let Ok(mut slot) = shared.rg_settings.lock() {
@@ -2442,6 +2730,29 @@ impl Player {
     /// Current target volume in dB (e.g. after an MPRIS `SetVolume`).
     pub fn volume_db(&self) -> f64 {
         f64::from_bits(self.shared.volume_target_db_bits.load(Ordering::SeqCst))
+    }
+    pub fn set_repeat(&self, mode: RepeatMode) {
+        let _ = self.cmd_tx.send(PlayerCommand::SetRepeat(mode));
+    }
+    pub fn repeat_mode(&self) -> RepeatMode {
+        RepeatMode::from_u8(self.shared.repeat_mode.load(Ordering::SeqCst))
+    }
+    pub fn set_shuffle(&self, on: bool) {
+        let _ = self.cmd_tx.send(PlayerCommand::SetShuffle(on));
+    }
+    pub fn shuffle(&self) -> bool {
+        self.shared.shuffle.load(Ordering::SeqCst)
+    }
+    /// Play the queue item at `queue_index` after the current track
+    /// (started immediately on Next/advance; FIFO for repeated calls).
+    pub fn queue_next(&self, queue_index: usize) {
+        let _ = self.cmd_tx.send(PlayerCommand::QueueNext(queue_index));
+    }
+    pub fn clear_up_next(&self) {
+        let _ = self.cmd_tx.send(PlayerCommand::ClearUpNext);
+    }
+    pub fn up_next_count(&self) -> usize {
+        self.shared.up_next_count.load(Ordering::SeqCst) as usize
     }
     pub fn set_replaygain(&self, mode: ReplayGainMode, preamp_db: f64) {
         let _ = self
@@ -3711,6 +4022,263 @@ mod tests {
         assert_eq!(recorded.lock().unwrap().len(), 24_000 * 2);
         player.shutdown();
         std::fs::remove_file(&path).ok();
+    }
+
+    fn expected_offset_i32(sample_index: usize, offset: usize) -> i32 {
+        (((sample_index + offset) % 30_000) as i16 as i32) << 16
+    }
+
+    fn wait_recorded_len(recorded: &Mutex<Vec<i32>>, min: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if recorded.lock().unwrap().len() >= min {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        recorded.lock().unwrap().len() >= min
+    }
+
+    fn recording_player(recorded: Arc<Mutex<Vec<i32>>>) -> Player {
+        let rec_out = RecordingOutput {
+            recorded,
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+        };
+        Player::with_config(
+            Box::new(rec_out),
+            PlayerConfig {
+                fades_enabled: false,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn build_order_identity_and_shuffle_properties() {
+        let mut rng = 42u64;
+        let (ord, pos) = build_order(5, 2, false, &mut rng);
+        assert_eq!(ord, vec![0, 1, 2, 3, 4]);
+        assert_eq!(pos, 2);
+        let (ord, pos) = build_order(5, 2, true, &mut rng);
+        assert_eq!(pos, 0);
+        assert_eq!(ord[0], 2);
+        let mut sorted = ord.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4]);
+        let (ord, _) = build_order(0, 0, true, &mut rng);
+        assert!(ord.is_empty());
+    }
+
+    #[test]
+    fn compute_advance_up_next_resume_and_no_double_play() {
+        let shared = Shared::new(false, 5, ReplayGainMode::Off, 0.0);
+        let mut order = vec![0, 1, 2];
+        let mut pos = 0usize;
+        let mut up: VecDeque<usize> = VecDeque::new();
+        let mut in_up = false;
+        let mut rng = 7u64;
+        let adv =
+            |order: &mut Vec<usize>,
+             pos: &mut usize,
+             up: &mut VecDeque<usize>,
+             in_up: &mut bool,
+             rng: &mut u64| { compute_advance(&shared, order, pos, up, in_up, rng) };
+        assert_eq!(
+            adv(&mut order, &mut pos, &mut up, &mut in_up, &mut rng),
+            Some(1)
+        );
+        assert!(!in_up);
+        // Queue the next-in-order track: plays once, resume continues past it.
+        up.push_back(2);
+        assert_eq!(
+            adv(&mut order, &mut pos, &mut up, &mut in_up, &mut rng),
+            Some(2)
+        );
+        assert!(in_up);
+        assert_eq!(
+            adv(&mut order, &mut pos, &mut up, &mut in_up, &mut rng),
+            None
+        );
+        assert!(!in_up);
+    }
+
+    #[test]
+    fn repeat_one_loops_same_track() {
+        let path = write_temp_wav(12_000, "repeat_one");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let player = recording_player(Arc::clone(&recorded));
+        player.set_repeat(RepeatMode::One);
+        player.play(&path);
+        assert!(
+            wait_recorded_len(&recorded, 48_000, Duration::from_secs(10)),
+            "two full plays recorded (len={})",
+            recorded.lock().unwrap().len()
+        );
+        player.stop();
+        player.shutdown();
+        let rec = recorded.lock().unwrap();
+        // The repeat seek flushes buffered-but-unwritten audio (same
+        // semantics as a user seek), and decode races ahead to EOF, so
+        // each play in the recording may be truncated to a prefix.
+        // Restart signature: pattern value drops to 0 from anything but
+        // the natural 29999->0 wrap of the underlying test pattern.
+        let mut first_restart = None;
+        let mut last_restart = None;
+        for i in 1..rec.len() {
+            if rec[i] == 0 && (rec[i - 1] >> 16) != 29_999 {
+                if first_restart.is_none() {
+                    first_restart = Some(i);
+                }
+                last_restart = Some(i);
+            }
+        }
+        let first = first_restart.expect("repeat-one restarted the track at least once");
+        let last = last_restart.unwrap();
+        for i in 0..first {
+            assert_eq!(rec[i], expected_i32(i), "first play prefix sample {i}");
+        }
+        for j in 0..(rec.len() - last).min(16_000) {
+            assert_eq!(rec[last + j], expected_i32(j), "restarted play sample {j}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn repeat_all_wraps_queue() {
+        let t1 = write_temp_wav_offset(12_000, "repall1", 0);
+        let t2 = write_temp_wav_offset(12_000, "repall2", 15_000);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let player = recording_player(Arc::clone(&recorded));
+        player.set_repeat(RepeatMode::All);
+        player.play_queue(vec![t1.clone(), t2.clone()]);
+        assert!(
+            wait_recorded_len(&recorded, 72_000, Duration::from_secs(10)),
+            "t1+t2+t1 recorded (len={})",
+            recorded.lock().unwrap().len()
+        );
+        player.stop();
+        player.shutdown();
+        let rec = recorded.lock().unwrap();
+        for i in 0..24_000 {
+            assert_eq!(rec[i], expected_offset_i32(i, 0), "pass1 t1 sample {i}");
+            assert_eq!(
+                rec[24_000 + i],
+                expected_offset_i32(i, 15_000),
+                "t2 sample {i}"
+            );
+            assert_eq!(
+                rec[48_000 + i],
+                expected_offset_i32(i, 0),
+                "wrapped t1 sample {i}"
+            );
+        }
+        std::fs::remove_file(&t1).ok();
+        std::fs::remove_file(&t2).ok();
+    }
+
+    #[test]
+    fn shuffle_plays_full_permutation() {
+        let offsets = [0usize, 7_500, 15_000, 22_500];
+        let paths: Vec<PathBuf> = offsets
+            .iter()
+            .enumerate()
+            .map(|(k, &off)| write_temp_wav_offset(6_000, &format!("shuf{k}"), off))
+            .collect();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let player = recording_player(Arc::clone(&recorded));
+        player.set_shuffle(true);
+        player.play_queue(paths.clone());
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "shuffled queue finishes (state={:?})",
+            player.state()
+        );
+        player.shutdown();
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.len(), 48_000);
+        let mut seen = Vec::new();
+        for seg in 0..4 {
+            let base = seg * 12_000;
+            let found = offsets
+                .iter()
+                .find(|&&off| (0..12_000).all(|i| rec[base + i] == expected_offset_i32(i, off)))
+                .unwrap_or_else(|| panic!("segment {seg} matches no source track"));
+            seen.push(*found);
+        }
+        assert_eq!(seen[0], 0, "starting track plays first under shuffle");
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, offsets.to_vec(), "every track played exactly once");
+        for p in &paths {
+            std::fs::remove_file(p).ok();
+        }
+    }
+
+    #[test]
+    fn up_next_interrupts_then_resumes_order() {
+        // Long tracks (200k frames > ring capacity) + gated output make
+        // the interleaving deterministic: decode cannot reach EOF of
+        // track 0 while the first write is gated.
+        let t0 = write_temp_wav_offset(200_000, "next0", 0);
+        let t1 = write_temp_wav_offset(200_000, "next1", 7_500);
+        let t2 = write_temp_wav_offset(200_000, "next2", 15_000);
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let gated = GatedOutput {
+            recorded: Arc::clone(&recorded),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            written_frames: Arc::new(AtomicU64::new(0)),
+            channels: 2,
+        };
+        let player = test_player(Box::new(gated));
+        player.play_queue(vec![t0.clone(), t1.clone(), t2.clone()]);
+        assert!(
+            wait_flag(&entered, Duration::from_secs(5)),
+            "output entered first write"
+        );
+        player.queue_next(2);
+        // Let the controller process QueueNext before unblocking output.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while player.up_next_count() != 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(player.up_next_count(), 1);
+        release.store(true, Ordering::SeqCst);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(20)),
+            "queue finishes (state={:?})",
+            player.state()
+        );
+        player.shutdown();
+        let rec = recorded.lock().unwrap();
+        // Order: t0, t2 (up-next), t1 (resume), then t2 again in normal
+        // order — queued tracks remain in the playlist order.
+        assert_eq!(rec.len(), 200_000 * 2 * 4);
+        for i in 0..4_000 {
+            assert_eq!(rec[i], expected_offset_i32(i, 0), "t0 sample {i}");
+            let b2 = 400_000 + i;
+            assert_eq!(
+                rec[b2],
+                expected_offset_i32(i, 15_000),
+                "t2-upnext sample {i}"
+            );
+            let b1 = 800_000 + i;
+            assert_eq!(rec[b1], expected_offset_i32(i, 7_500), "t1 sample {i}");
+            let b2b = 1_200_000 + i;
+            assert_eq!(
+                rec[b2b],
+                expected_offset_i32(i, 15_000),
+                "t2-in-order sample {i}"
+            );
+        }
+        std::fs::remove_file(&t0).ok();
+        std::fs::remove_file(&t1).ok();
+        std::fs::remove_file(&t2).ok();
     }
 
     #[test]

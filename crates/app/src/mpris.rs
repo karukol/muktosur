@@ -8,8 +8,8 @@
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use mpris_server::{Metadata, PlaybackStatus, Player as MprisPlayer, Time, TrackId};
-use muktosur_audio::engine::{Player, PlayerState};
+use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Player as MprisPlayer, Time, TrackId};
+use muktosur_audio::engine::{Player, PlayerState, RepeatMode};
 
 enum MprisCommand {
     SetStatus(PlaybackStatus),
@@ -30,6 +30,8 @@ enum MprisCommand {
         sample_rate: u32,
     },
     SetVolume(f64),
+    SetLoopStatus(LoopStatus),
+    SetShuffle(bool),
 }
 
 pub struct MprisHandle {
@@ -55,6 +57,22 @@ fn play(p: &Player) {
         PlayerState::Playing | PlayerState::Seeking => {}
         PlayerState::Paused => p.resume(),
         PlayerState::Stopped | PlayerState::Ended => p.restart(),
+    }
+}
+
+fn repeat_to_loop(mode: RepeatMode) -> LoopStatus {
+    match mode {
+        RepeatMode::Off => LoopStatus::None,
+        RepeatMode::All => LoopStatus::Playlist,
+        RepeatMode::One => LoopStatus::Track,
+    }
+}
+
+fn loop_to_repeat(status: LoopStatus) -> RepeatMode {
+    match status {
+        LoopStatus::None => RepeatMode::Off,
+        LoopStatus::Playlist => RepeatMode::All,
+        LoopStatus::Track => RepeatMode::One,
     }
 }
 
@@ -108,6 +126,8 @@ impl MprisHandle {
                     .can_go_previous(true)
                     .can_quit(true)
                     .playback_status(PlaybackStatus::Stopped)
+                    .loop_status(LoopStatus::None)
+                    .shuffle(false)
                     .build()
                     .await
                 {
@@ -212,6 +232,18 @@ impl MprisHandle {
                         });
                     });
                 }
+                {
+                    let w = engine.clone();
+                    player.connect_set_loop_status(move |_, status| {
+                        with_engine(&w, |p| p.set_repeat(loop_to_repeat(status)));
+                    });
+                }
+                {
+                    let w = engine.clone();
+                    player.connect_set_shuffle(move |_, shuffle| {
+                        with_engine(&w, |p| p.set_shuffle(shuffle));
+                    });
+                }
                 player.connect_quit(|_| {
                     gtk4::glib::MainContext::default().invoke(|| {
                         use gtk4::prelude::*;
@@ -295,6 +327,12 @@ impl MprisHandle {
                                     MprisCommand::SetVolume(v) => {
                                         let _ = player.set_volume(v).await;
                                     }
+                                    MprisCommand::SetLoopStatus(status) => {
+                                        let _ = player.set_loop_status(status).await;
+                                    }
+                                    MprisCommand::SetShuffle(shuffle) => {
+                                        let _ = player.set_shuffle(shuffle).await;
+                                    }
                                     MprisCommand::SetPosition {
                                         position_frames,
                                         sample_rate,
@@ -363,6 +401,16 @@ impl MprisHandle {
 
     pub fn set_volume(&self, volume: f64) {
         let _ = self.tx.try_send(MprisCommand::SetVolume(volume));
+    }
+
+    pub fn set_loop_status(&self, mode: RepeatMode) {
+        let _ = self
+            .tx
+            .try_send(MprisCommand::SetLoopStatus(repeat_to_loop(mode)));
+    }
+
+    pub fn set_shuffle(&self, shuffle: bool) {
+        let _ = self.tx.try_send(MprisCommand::SetShuffle(shuffle));
     }
 }
 

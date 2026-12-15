@@ -472,3 +472,26 @@ reopen-correctness cluster; all fixed here:
   (acquire path is bounded at 8 s); removing one CUE/M3U8 segment row
   doesn't persist (config granularity is per-file); GTK 4.6
   `select_current_row` scroll fallback unverified on real 4.6.
+
+### Phase 1: playback modes & up-next queue (2026-12-15)
+
+- Engine: `RepeatMode {Off, All, One}` + shuffle as Shared atomics with
+  `Player` setters/getters; controller keeps a playback *order*
+  permutation (identity, or Fisher-Yates with current track anchored
+  first) separate from queue order. Natural advance, skip-on-error,
+  Next/Prev all traverse the order. Repeat-One restarts via in-place
+  epoch-bump + seek (no reopen). Repeat-All wraps (reshuffles on wrap).
+  Up-next queue (`queue_next(idx)`, FIFO): pops before order traversal,
+  keeps the interrupted resume point, and consumes the order step when
+  the queued track is also next-in-order (no double-play). Queue loads
+  and Stop clear the diversion; `Prev` clears it.
+- GUI: shuffle/repeat icon toggles in the now-playing strip (repeat
+  cycles Off→All→One with distinct icon), synced from engine state each
+  tick (MPRIS clients can drive them too); row context menu gains
+  "Play Next" (queues when the row's playlist is playing, else starts
+  that playlist there); status footer shows active modes.
+- MPRIS: `LoopStatus` ↔ repeat and `Shuffle` read/write wired both ways.
+- Tests: +6 (85 passed, 5 ignored): order permutation properties,
+  compute_advance up-next/resume semantics, repeat-one restart
+  signatures, repeat-all wrap sequence, shuffle full-permutation
+  playback, gated up-next interrupt/resume with long tracks.
