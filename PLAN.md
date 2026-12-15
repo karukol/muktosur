@@ -522,3 +522,16 @@ reopen-correctness cluster; all fixed here:
   base 4.6 build keeps the flat sorted library (same queue semantics).
 - New `LibraryNode` GObject + grouping builder with unit tests
   (89 passed, 5 ignored).
+
+### Universal tarball bundle (2026-12-15)
+
+- `crates/app/packaging/build-tarball.sh` builds the app in an Ubuntu
+  22.04 container (glibc 2.35 floor; flat GTK 4.6 library, no native
+  PipeWire backend — bundled PulseAudio reaches PipeWire via
+  pipewire-pulse) and assembles `muktosur-<version>-x86_64.tar.xz`
+  (~13 MB) with every non-libc library bundled (collected in-container;
+  host-side copying silently misses version-skewed libs), gdk-pixbuf
+  loaders, GIO modules, desktop file, icons, and a `run.sh` launcher.
+- Verified: `ldd` fully resolves inside a pristine ubuntu:22.04
+  container, and the binary launches there up to GTK display init.
+  Output lands in `target/dist/` (git-excluded, built on demand).
