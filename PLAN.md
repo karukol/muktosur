@@ -495,3 +495,18 @@ reopen-correctness cluster; all fixed here:
   compute_advance up-next/resume semantics, repeat-one restart
   signatures, repeat-all wrap sequence, shuffle full-permutation
   playback, gated up-next interrupt/resume with long tracks.
+
+### Phase 2: library browser (scan-on-demand) (2026-12-15)
+
+- Config gains `library_roots`; Settings → Music Library lists roots
+  with add/remove folder (modern FileDialog / FileChooserNative).
+- A pinned **Library** tab (sentinel id, placeholder config entry at
+  index 0 whose paths are never persisted) is created/synced from
+  roots. Scan-on-demand: collect files under roots (deduped across
+  overlapping roots), load through the existing progressive loader,
+  sorted Artist → Album → Title by default. Rescan via the header
+  menu or clearing the tab; rescanning stops library playback first.
+  No index/cache file and no network, per the approved roadmap.
+- Tests: +2 (87 passed, 5 ignored): library_roots config round-trip,
+  root-overlap dedupe over a temp tree. Deferred, as before: removing
+  individual library/CUE rows does not persist (per-file granularity).

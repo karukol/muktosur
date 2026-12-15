@@ -379,8 +379,13 @@ enum LoadMsg {
     },
 }
 
+/// Sentinel playlist id for the pinned Library tab (never assigned by
+/// `next_playlist_id`, which counts up from 0).
+const LIBRARY_PLAYLIST_ID: u64 = u64::MAX;
+
 struct Playlist {
     id: u64,
+    page: Overlay,
     store: gtk4::gio::ListStore,
     filter: CustomFilter,
     sort_model: SortListModel,
@@ -520,6 +525,70 @@ fn collect_audio_files(root: &Path) -> Vec<PathBuf> {
             }
         }
         out.sort();
+    }
+    out
+}
+
+/// All audio files under the library roots, deduplicated and sorted
+/// (overlapping roots must not double-list tracks).
+fn collect_library_paths(roots: &[String]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        for p in collect_audio_files(Path::new(root)) {
+            if seen.insert(p.clone()) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn rebuild_roots_box(roots_box: &GtkBox, roots_local: &Rc<RefCell<Vec<String>>>) {
+    while let Some(child) = roots_box.first_child() {
+        roots_box.remove(&child);
+    }
+    let roots = roots_local.borrow().clone();
+    if roots.is_empty() {
+        let label = Label::new(Some(
+            "No library folders. Add a folder to browse your collection in the Library tab.",
+        ));
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.add_css_class("dim-label");
+        roots_box.append(&label);
+        return;
+    }
+    for (i, root) in roots.iter().enumerate() {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        let label = Label::new(Some(root));
+        label.set_xalign(0.0);
+        label.set_hexpand(true);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        row.append(&label);
+        let remove_btn = Button::with_label("\u{00d7}");
+        remove_btn.add_css_class("flat");
+        remove_btn.set_tooltip_text(Some("Remove folder"));
+        let rb = roots_box.clone();
+        let rl = roots_local.clone();
+        remove_btn.connect_clicked(move |_| {
+            rl.borrow_mut().remove(i);
+            rebuild_roots_box(&rb, &rl);
+        });
+        row.append(&remove_btn);
+        roots_box.append(&row);
+    }
+}
+
+fn dedupe_strings(items: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let t = item.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            out.push(t.to_string());
+        }
     }
     out
 }
@@ -925,7 +994,8 @@ impl App {
     fn sync_tab_close_buttons(&self) {
         let show = self.playlists.len() > 1;
         for pl in &self.playlists {
-            pl.close_btn.set_visible(show);
+            pl.close_btn
+                .set_visible(show && pl.id != LIBRARY_PLAYLIST_ID);
         }
     }
 
@@ -946,7 +1016,10 @@ impl App {
     fn add_playlist(&mut self, rc: &Rc<RefCell<App>>, name: String) -> usize {
         let id = self.next_playlist_id;
         self.next_playlist_id += 1;
+        self.add_playlist_with_id(rc, name, id)
+    }
 
+    fn add_playlist_with_id(&mut self, rc: &Rc<RefCell<App>>, name: String, id: u64) -> usize {
         let store = gtk4::gio::ListStore::new::<TrackObject>();
         let query_rc = self.search_query.clone();
         let filter = CustomFilter::new(move |obj| {
@@ -1135,6 +1208,7 @@ impl App {
         self.notebook.append_page(&page_overlay, Some(&tab_box));
         self.playlists.push(Playlist {
             id,
+            page: page_overlay,
             store,
             filter,
             sort_model,
@@ -1148,6 +1222,94 @@ impl App {
         });
         self.sync_tab_close_buttons();
         idx
+    }
+
+    fn library_index(&self) -> Option<usize> {
+        self.playlists
+            .iter()
+            .position(|p| p.id == LIBRARY_PLAYLIST_ID)
+    }
+
+    /// Ensure the pinned Library tab exists iff library roots are set.
+    /// The tab is backed by a placeholder entry at index 0 of both
+    /// playlist vecs; its paths are never persisted (roots are).
+    fn sync_library_tab(&mut self, rc: &Rc<RefCell<App>>) {
+        let has_lib = self.library_index().is_some();
+        if self.config.library_roots.is_empty() {
+            if has_lib && self.playlists.len() > 1 {
+                self.close_playlist_by_id(LIBRARY_PLAYLIST_ID);
+            }
+            return;
+        }
+        if has_lib {
+            return;
+        }
+        self.config.playlists.insert(
+            0,
+            PlaylistData {
+                name: "Library".to_string(),
+                paths: Vec::new(),
+            },
+        );
+        // Index 0 insertion shifts every other playlist by one.
+        self.config.active_playlist += 1;
+        let idx = self.add_playlist_with_id(rc, "Library".to_string(), LIBRARY_PLAYLIST_ID);
+        let pl = self.playlists.remove(idx);
+        self.playlists.insert(0, pl);
+        let page = self.playlists[0].page.clone();
+        self.notebook.reorder_child(&page, Some(0));
+        self.apply_library_sorter();
+        self.dirty = true;
+    }
+
+    fn apply_library_sorter(&mut self) {
+        let Some(idx) = self.library_index() else {
+            return;
+        };
+        let sorter = CustomSorter::new(|a, b| {
+            let (Some(aa), Some(bb)) = (
+                a.downcast_ref::<TrackObject>(),
+                b.downcast_ref::<TrackObject>(),
+            ) else {
+                return gtk4::Ordering::Equal;
+            };
+            let ord = aa
+                .artist()
+                .cmp(&bb.artist())
+                .then_with(|| aa.album().cmp(&bb.album()))
+                .then_with(|| aa.title().cmp(&bb.title()))
+                .then_with(|| aa.path().cmp(&bb.path()));
+            match ord {
+                std::cmp::Ordering::Less => gtk4::Ordering::Smaller,
+                std::cmp::Ordering::Greater => gtk4::Ordering::Larger,
+                std::cmp::Ordering::Equal => gtk4::Ordering::Equal,
+            }
+        });
+        self.playlists[idx].sort_model.set_sorter(Some(&sorter));
+    }
+
+    /// (Re)scan library roots into the Library tab (on-demand indexing:
+    /// nothing is cached on disk beyond the roots themselves).
+    fn scan_library(&mut self) {
+        let Some(idx) = self.library_index() else {
+            return;
+        };
+        if self.playing_playlist_id == Some(LIBRARY_PLAYLIST_ID) {
+            self.playing_playlist_id = None;
+            self.set_playing_track(None, false);
+            self.mpris_index = None;
+            self.last_index = None;
+            if let Some(p) = &self.player {
+                p.stop();
+            }
+        }
+        let paths = collect_library_paths(&self.config.library_roots);
+        self.playlists[idx].generation += 1;
+        self.playlists[idx].store.remove_all();
+        if !paths.is_empty() {
+            self.spawn_loader(idx, paths);
+        }
+        self.dirty = true;
     }
 
     fn close_playlist_by_id(&mut self, id: u64) {
@@ -1177,6 +1339,15 @@ impl App {
 
     fn clear_active_playlist(&mut self) {
         let idx = self.active_idx();
+        if self
+            .playlists
+            .get(idx)
+            .is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID)
+        {
+            // Clearing the library means rescanning its roots.
+            self.scan_library();
+            return;
+        }
         let Some(pl) = self.playlists.get_mut(idx) else {
             return;
         };
@@ -2981,6 +3152,62 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         eq_card.append(&eq_actions);
     }
 
+    // Music Library roots (scanned on demand into the pinned tab).
+    let (lib_sec, lib_card) = settings_section("Music Library");
+    let roots_local: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(cfg.library_roots.clone()));
+    let roots_box = GtkBox::new(Orientation::Vertical, 4);
+    rebuild_roots_box(&roots_box, &roots_local);
+    lib_card.append(&roots_box);
+    let add_root_btn = Button::with_label("Add Folder\u{2026}");
+    add_root_btn.set_halign(gtk4::Align::Start);
+    {
+        let win = window.clone();
+        let roots_box2 = roots_box.clone();
+        let roots_local2 = roots_local.clone();
+        add_root_btn.connect_clicked(move |_| {
+            let win_c = win.clone();
+            let rb = roots_box2.clone();
+            let rl = roots_local2.clone();
+            let on_path = move |path: PathBuf| {
+                let text = path.to_string_lossy().into_owned();
+                {
+                    let mut cur = rl.borrow_mut();
+                    if !cur.contains(&text) {
+                        cur.push(text);
+                    }
+                }
+                rebuild_roots_box(&rb, &rl);
+            };
+            #[cfg(feature = "gtk4-modern")]
+            {
+                let dialog = FileDialog::new();
+                dialog.set_title("Add Library Folder");
+                dialog.select_folder(Some(&win_c), gtk4::gio::Cancellable::NONE, move |result| {
+                    if let Ok(file) = result {
+                        if let Some(path) = file.path() {
+                            on_path(path);
+                        }
+                    }
+                });
+            }
+            #[cfg(not(feature = "gtk4-modern"))]
+            show_file_chooser_native(
+                "Add Library Folder",
+                &win_c,
+                gtk4::FileChooserAction::SelectFolder,
+                false,
+                None,
+                None,
+                move |paths| {
+                    if let Some(p) = paths.into_iter().next() {
+                        on_path(p);
+                    }
+                },
+            );
+        });
+    }
+    lib_card.append(&add_root_btn);
+
     let vbox = GtkBox::new(Orientation::Vertical, 14);
     vbox.set_margin_top(16);
     vbox.set_margin_bottom(16);
@@ -2989,6 +3216,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
     vbox.append(&out_sec);
     vbox.append(&gain_sec);
     vbox.append(&eq_sec);
+    vbox.append(&lib_sec);
 
     let buttons = GtkBox::new(Orientation::Horizontal, 8);
     buttons.set_halign(gtk4::Align::End);
@@ -3076,6 +3304,8 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             };
             app.config.crossfeed = cf_cfg;
             app.config.eq_bands = sanitize_eq_bands(&eq_bands_current.borrow());
+            let old_roots = app.config.library_roots.clone();
+            app.config.library_roots = dedupe_strings(&roots_local.borrow());
             if needs_recreate {
                 app.hot_swap_player();
             } else if let Some(p) = &app.player {
@@ -3090,6 +3320,12 @@ fn open_settings(rc: Rc<RefCell<App>>) {
             app.applying_volume = false;
             app.dirty = true;
             app.save_config();
+            if app.config.library_roots != old_roots {
+                app.sync_library_tab(&rc2);
+                if !app.config.library_roots.is_empty() {
+                    app.scan_library();
+                }
+            }
             drop(app);
             window2.close();
         });
@@ -3109,6 +3345,13 @@ fn open_rename_playlist_dialog(rc: Rc<RefCell<App>>) {
     let (main_window, idx, current_name) = {
         let app = rc.borrow();
         let idx = app.active_idx();
+        if app
+            .playlists
+            .get(idx)
+            .is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID)
+        {
+            return;
+        }
         let name = app
             .playlists
             .get(idx)
@@ -3578,6 +3821,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         sec_pl.append(Some("Export Playlist (M3U8)…"), Some("win.export-playlist"));
         sec_pl.append(Some("Rename Playlist…"), Some("win.rename-playlist"));
         sec_pl.append(Some("Clear Playlist"), Some("win.clear-playlist"));
+        sec_pl.append(Some("Rescan Library"), Some("win.rescan-library"));
         primary_menu.append_section(None, &sec_pl);
     }
     let menu_btn = MenuButton::builder()
@@ -3807,14 +4051,30 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         } else {
             config.playlists.clone()
         };
-        for pl in &saved {
-            let idx = app.add_playlist(&rc.clone(), pl.name.clone());
-            if !pl.paths.is_empty() {
+        for (i, pl) in saved.iter().enumerate() {
+            // The persisted Library placeholder (index 0, no paths) backs
+            // the pinned tab; roots are scanned separately below.
+            let is_lib_placeholder = i == 0
+                && pl.paths.is_empty()
+                && pl.name == "Library"
+                && !app.config.library_roots.is_empty();
+            let idx = if is_lib_placeholder {
+                app.add_playlist_with_id(&rc.clone(), pl.name.clone(), LIBRARY_PLAYLIST_ID)
+            } else {
+                app.add_playlist(&rc.clone(), pl.name.clone())
+            };
+            if !pl.paths.is_empty() && !is_lib_placeholder {
                 let paths: Vec<PathBuf> = pl.paths.iter().map(PathBuf::from).collect();
                 app.spawn_loader(idx, paths);
             }
         }
-        let active = config
+        app.sync_library_tab(&rc.clone());
+        if app.library_index().is_some() {
+            app.apply_library_sorter();
+            app.scan_library();
+        }
+        let active = app
+            .config
             .active_playlist
             .min(app.playlists.len().saturating_sub(1));
         app.notebook.set_current_page(Some(active as u32));
@@ -3903,6 +4163,13 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
             add_win_action(
                 "clear-playlist",
                 Box::new(move || confirm_clear_playlist(rc2.clone())),
+            );
+        }
+        {
+            let rc2 = rc.clone();
+            add_win_action(
+                "rescan-library",
+                Box::new(move || rc2.borrow_mut().scan_library()),
             );
         }
         {
@@ -4168,6 +4435,48 @@ fn classify_status_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dedupe_strings_trims_and_dedupes() {
+        assert_eq!(
+            dedupe_strings(&[
+                "/music".to_string(),
+                " /music ".to_string(),
+                String::new(),
+                "/tunes".to_string(),
+                "/music".to_string(),
+            ]),
+            vec!["/music".to_string(), "/tunes".to_string()]
+        );
+    }
+
+    #[test]
+    fn collect_library_paths_dedupes_overlapping_roots() {
+        let base = std::env::temp_dir().join(format!(
+            "muktosur-lib-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sub = base.join("album");
+        std::fs::create_dir_all(&sub).unwrap();
+        for name in ["a.mp3", "b.flac", "notes.txt"] {
+            std::fs::write(sub.join(name), b"x").unwrap();
+        }
+        std::fs::write(base.join("top.wav"), b"x").unwrap();
+        let roots = vec![
+            base.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+        ];
+        let paths = collect_library_paths(&roots);
+        assert_eq!(paths.len(), 3, "overlapping roots must not double-list");
+        assert!(paths.contains(&sub.join("a.mp3")));
+        assert!(paths.contains(&sub.join("b.flac")));
+        assert!(paths.contains(&base.join("top.wav")));
+        std::fs::remove_dir_all(&base).ok();
+    }
 
     #[test]
     fn eq_preset_index_matches_builtins_and_custom() {

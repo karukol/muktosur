@@ -9,7 +9,7 @@ State: **v0.1.0-1, Phases 0–8 complete, installed on this machine**
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"   # rustup 1.100; NEVER apt cargo (1.75 too old)
-cargo test --workspace --all-features  # 85 unit tests (+5 ignored), clippy clean
+cargo test --workspace --all-features  # 87 unit tests (+5 ignored), clippy clean
 cargo run -p muktosur-app --features gui        # GUI app
 cargo deb -p muktosur-app --features gui        # rebuild .deb (release)
 cargo build -p muktosur-audio --features alsa,pulse,opus,wavpack --bin player_cli

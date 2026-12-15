@@ -26,6 +26,9 @@ pub struct Config {
     pub exclusive: bool,
     pub fades_enabled: bool,
     pub playlists: Vec<PlaylistData>,
+    /// Music folders shown in the pinned Library tab (scanned on demand;
+    /// the placeholder playlist entry at index 0 backs the tab).
+    pub library_roots: Vec<String>,
     pub eq_bands: Vec<muktosur_core::dsp::EqBand>,
     pub crossfeed: Option<muktosur_core::dsp::CrossfeedConfig>,
     pub active_playlist: usize,
@@ -46,6 +49,7 @@ impl Default for Config {
                 name: "Playlist 1".to_string(),
                 paths: Vec::new(),
             }],
+            library_roots: Vec::new(),
             eq_bands: Vec::new(),
             crossfeed: None,
             active_playlist: 0,
@@ -104,6 +108,7 @@ mod tests {
                 name: "Evening".to_string(),
                 paths: vec!["/music/a.flac".to_string(), "/music/b.mp3".to_string()],
             }],
+            library_roots: vec!["/music".to_string(), "/media/tunes".to_string()],
             ..Default::default()
         };
         let path =
