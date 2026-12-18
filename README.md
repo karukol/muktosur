@@ -34,9 +34,17 @@ flat by default, tuned for headphone/IEM listening.
 
 ## Installation
 
-```sh
-sudo apt install ./target/debian/muktosur_0.1.0-1_amd64.deb
-```
+Download the latest release from [GitHub Releases](https://github.com/karukol/muktosur/releases):
+
+- **Ubuntu 24.04 / Linux Mint 22.x / Debian 13 (amd64):**
+  ```sh
+  sudo apt install ./muktosur_0.1.0-1_amd64.deb
+  ```
+- **Universal x86_64 Linux tarball** (glibc ≥ 2.35, e.g. Ubuntu 22.04+, Fedora, Arch, openSUSE):
+  ```sh
+  tar -xf muktosur-0.1.0-x86_64.tar.xz
+  ./muktosur-0.1.0-x86_64/run.sh
+  ```
 
 (or build it yourself, below). Then launch **Muktosur** from your
 application menu or run `muktosur` in a terminal.
