@@ -7,6 +7,8 @@ flat by default, tuned for headphone/IEM listening.
 
 **Current release: 0.1.0-1** · Target: Linux Mint 22.3 / Ubuntu 24.04 (amd64)
 
+![Muktosur main window](docs/screenshot-main.png)
+
 ## Features
 
 - **Bit-perfect playback**: direct `hw:` ALSA output with format/rate

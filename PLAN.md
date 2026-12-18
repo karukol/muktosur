@@ -540,3 +540,55 @@ reopen-correctness cluster; all fixed here:
   stack is intentionally not bundled (host glib >= 2.72 on any GTK 4
   desktop; avoids host dlopen module mismatches), verified resolving
   in a pristine jammy container with only host glib added.
+
+### Code review hardening & public v0.1.0 release (2026-12-19)
+
+- Completed a full read-only audit of all crates, CLI bins, tests, Cargo
+  manifests, packaging scripts, README, and vendored `zbus` handshake patch,
+  then fixed all Critical/High (excluding Flatpak) and key Medium/Low items
+  across four batches (`b6fa79d`):
+  - **Outputs & ReserveDevice1:** fixed PulseAudio `S24Le` → `S24_32le` mapping,
+    frame-aligned `write_copy`, bounded stall/shutdown, and persistent write
+    error cap; fixed ALSA `RequestNameReply::AlreadyOwner` takeover and
+    fast-fail D-Bus errors; clamped PipeWire `sample_rate` and rejected
+    sub-frame writes; replaced `player_cli` dual arg parsers with single-pass
+    validation.
+  - **Core DSP, decoder & library:** rejected non-finite ReplayGain tags/gains;
+    converted `SymphoniaDecoder::seek` targets via `frames_to_ts` (`i128`);
+    hardened MP4 64-bit box bounds, `b"soun"` track selection (with `hdlr`-less
+    fallback), strict `----`/`name`/`data` `iTunSMPB` parsing, and AAC-only
+    trimming; split ID3 `TXXX` raw bytes for UTF-16 BOM safety and fixed v2.4
+    per-frame unsync; hardened `write_metadata` temp files; stripped UTF-8 BOMs
+    and fixed header latching/aliases/`file://localhost/`/newlines/trailing
+    `INDEX 00`; replaced tautological limiter test with proportionality check.
+  - **Engine:** added `producer_in_push` Dekker handshake closing the
+    `push_to_ring` epoch TOCTOU; fixed `OutputSink` silent stall recovery paths
+    via `reopen_failed`; cleared `decode_eof` before `format_drain` and added
+    `consumer.is_empty()` to EOF check; re-checked `epoch` after `LoadGapless`
+    I/O; tracked `eq_seen_channels`; routed fade-out tails through active DSP;
+    capped `RepeatMode::All` failures; switched `RepeatMode::One` to gapless
+    `LoadGapless`; reloaded audible track on seek during preload; clamped
+    `NaN`/`+inf` volume dB; unpinned shuffle wrap; slept when paused on full
+    ring; clamped `decode_frames` for >16 channels.
+  - **GUI, MPRIS, config & packaging:** bound/unbound Library `TreeExpander`
+    in `connect_bind`/`connect_unbind`; fixed `open_external_paths`, GTK 4.6
+    Library D&D, `gtk4-modern` tag editor & async close/mismatch handling,
+    `sync_library_tab` startup index lookup, `LoadMsg::Done` generation +
+    cancel flag, symlink cycle guard, `EqEditor`/`ListItem` weak refs,
+    multi-file D&D, `summary_cache`, `hot_swap_player` repeat/shuffle,
+    Library `select_current_row`, cover clearing, and search broadcast;
+    upgraded `mpris.rs` (`TrackBounds`, `Seeked`/position sync, initial/echoed
+    volume, `DesktopEntry`, `i128`, unbounded channel, 2 s init timeout, clean
+    `Drop` join); made `config.rs` atomic with `.bak` backup and `sanitize()`;
+    fixed `pipewire?/v0_3_49` weak dep, raised MSRV to `1.89`, added
+    `default-run = "muktosur"`, hardened `build-tarball.sh` (removed host-ABI
+    GIO modules, relocatable `loaders.cache.in`), updated `muktosur.desktop`
+    MIME types and `README.md`.
+- Verification: `cargo test --workspace --all-features` (**107 passed, 0 failed,
+  5 ignored**), `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  clean, GTK 4.6 and `gui,gtk4-modern` (no `pipewire`) checks clean, isolated
+  `dbus-run-session` live MPRIS GUI smoke test passed.
+- Release (`293461e`, tag `v0.1.0`): added `.gitignore`, untracked build
+  `.deb`s, made `karukol/muktosur` **public**, rebuilt both release artifacts
+  (`muktosur_0.1.0-1_amd64.deb` and `muktosur-0.1.0-x86_64.tar.xz`), and
+  published `https://github.com/karukol/muktosur/releases/tag/v0.1.0`.
