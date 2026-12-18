@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+default-run = "muktosur"
 
 [[bin]]
 name = "muktosur"
@@ -18,7 +19,7 @@ gtk4-modern = ["gtk4/v4_14", "muktosur-audio/pipewire-0_3_49"]
 # Native PipeWire backend (needs libpipewire >= 0.3.65; Ubuntu 22.04 uses Pulse/ALSA).
 pipewire = ["muktosur-audio/pipewire"]
 # GTK4 GUI; needs libgtk-4-dev (sudo apt install libgtk-4-dev).
-gui = ["dep:gtk4"]
+gui = ["dep:gtk4", "dep:tokio", "dep:mpris-server"]
 
 [dependencies]
 muktosur-core = { path = "../core" }
@@ -27,8 +28,8 @@ gtk4 = { version = "0.10", features = ["v4_6"], optional = true }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 directories = "6"
-tokio = { version = "1", features = ["rt", "macros", "sync"] }
-mpris-server = "0.11"
+tokio = { version = "1", features = ["rt", "macros", "sync"], optional = true }
+mpris-server = { version = "0.11", optional = true }
 
 [package.metadata.deb]
 name = "muktosur"

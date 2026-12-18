@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 1 second of 440 Hz stereo sine at 48 kHz, i16.
     let mut buf = vec![0i16; 48_000 * 2];
-    for (i, frame) in buf.chunks_exact_mut(2).enumerate() {
+    for (i, frame) in buf.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let t = i as f64 / 48_000.0;
         let v = (440.0 * std::f64::consts::TAU * t).sin() * 0.25;
         let s = (v * i16::MAX as f64) as i16;

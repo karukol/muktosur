@@ -29,7 +29,8 @@ fn boxed(e: impl std::fmt::Display) -> Box<dyn std::error::Error + Send + Sync> 
 fn pulse_format(format: SampleFormat) -> PulseFormat {
     match format {
         SampleFormat::S16Le => PulseFormat::S16le,
-        SampleFormat::S24_3Le | SampleFormat::S24Le => PulseFormat::S24le,
+        SampleFormat::S24_3Le => PulseFormat::S24le,
+        SampleFormat::S24Le => PulseFormat::S24_32le,
         SampleFormat::S32Le => PulseFormat::S32le,
     }
 }
@@ -47,6 +48,8 @@ pub struct PulseOutput {
     tx: Option<SyncSender<Vec<u8>>>,
     ret_rx: Receiver<Vec<u8>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    abort: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
     channels: u16,
     sample_rate: u32,
     bits: u16,
@@ -63,6 +66,8 @@ impl PulseOutput {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let abort = Arc::new(AtomicBool::new(false));
         let abort_worker = Arc::clone(&abort);
+        let dead = Arc::new(AtomicBool::new(false));
+        let dead_worker = Arc::clone(&dead);
         let (rate, pulse_fmt, sample_bytes) = (
             info.sample_rate,
             pulse_format(format),
@@ -78,6 +83,7 @@ impl PulseOutput {
                 sample_bytes,
                 ready_tx,
                 abort_worker,
+                dead_worker,
             );
         });
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
@@ -85,6 +91,8 @@ impl PulseOutput {
                 tx: Some(tx),
                 ret_rx,
                 handle: Some(handle),
+                abort,
+                dead,
                 channels,
                 sample_rate: info.sample_rate,
                 bits,
@@ -105,15 +113,42 @@ impl Output for PulseOutput {
         if samples.is_empty() {
             return Ok(());
         }
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(boxed("pulse worker gone"));
+        }
+        let ch = self.channels.max(1) as usize;
+        let whole = samples.len() / ch * ch;
+        if whole == 0 {
+            return Err(boxed("pulse write must contain at least one full frame"));
+        }
+        let samples = &samples[..whole];
         let needed = samples.len() * self.format.bytes_per_sample();
         let mut buf = self.ret_rx.try_recv().unwrap_or_default();
         buf.resize(needed, 0);
         let packed = pack_i32(samples, self.format, &mut buf);
         debug_assert_eq!(packed, needed);
         let tx = self.tx.as_ref().expect("pulse output open");
-        tx.send(buf)
-            .map_err(|e| boxed(format!("pulse worker gone: {e}")))?;
-        let ch = self.channels.max(1) as usize;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut pending_buf = buf;
+        loop {
+            if self.dead.load(Ordering::SeqCst) {
+                return Err(boxed("pulse worker gone"));
+            }
+            match tx.try_send(pending_buf) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(boxed("pulse worker gone"));
+                }
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        self.abort.store(true, Ordering::SeqCst);
+                        return Err(boxed("timed out waiting for PulseAudio buffer space"));
+                    }
+                    pending_buf = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
         self.frames
             .fetch_add((samples.len() / ch) as u64, Ordering::SeqCst);
         Ok(())
@@ -164,7 +199,15 @@ fn pulse_thread(
     sample_bytes: u32,
     ready_tx: SyncSender<std::result::Result<(), String>>,
     abort: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
 ) {
+    struct DeadGuard(Arc<AtomicBool>);
+    impl Drop for DeadGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _dead_guard = DeadGuard(dead);
     let mut ml = match Mainloop::new() {
         Some(m) => m,
         None => {
@@ -270,7 +313,12 @@ fn pulse_thread(
     let mut pending: Vec<u8> = Vec::new();
     let mut disconnected = false;
     let mut last_activity = Instant::now();
+    let mut write_errors: u32 = 0;
+    let frame = frame_bytes as usize;
     'outer: loop {
+        if abort.load(Ordering::SeqCst) {
+            break 'outer;
+        }
         ml.iterate(false);
         match stream.get_state() {
             StreamState::Failed | StreamState::Terminated => break,
@@ -285,7 +333,10 @@ fn pulse_thread(
                     done2.store(true, Ordering::SeqCst);
                 })));
                 let deadline = Instant::now() + Duration::from_secs(2);
-                while !done.load(Ordering::SeqCst) && Instant::now() < deadline {
+                while !done.load(Ordering::SeqCst)
+                    && !abort.load(Ordering::SeqCst)
+                    && Instant::now() < deadline
+                {
                     ml.iterate(false);
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -311,6 +362,10 @@ fn pulse_thread(
                 }
             }
         }
+        if disconnected && last_activity.elapsed() > Duration::from_secs(2) {
+            // Bounded shutdown: do not hang Drop indefinitely on a stalled server.
+            break 'outer;
+        }
         match stream.get_state() {
             StreamState::Ready => {}
             _ => {
@@ -319,20 +374,26 @@ fn pulse_thread(
             }
         }
         let writable = stream.writable_size().unwrap_or(0);
-        if writable == 0 {
+        let n = (writable.min(pending.len()) / frame) * frame;
+        if n == 0 {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let n = writable.min(pending.len());
         match stream.write_copy(&pending[..n], 0, SeekMode::Relative) {
             Ok(()) => {
+                write_errors = 0;
                 pending.drain(..n);
                 last_activity = Instant::now();
                 if pending.is_empty() && pending.capacity() > 0 {
                     let _ = ret_tx.try_send(std::mem::take(&mut pending));
                 }
             }
-            Err(_) => {
+            Err(e) => {
+                write_errors += 1;
+                if write_errors >= 50 {
+                    eprintln!("pulse: persistent write error ({e}); stopping stream");
+                    break 'outer;
+                }
                 // Would-block races etc.: let the mainloop run and retry.
                 ml.iterate(false);
                 std::thread::sleep(Duration::from_millis(1));
@@ -341,4 +402,36 @@ fn pulse_thread(
     }
     let _ = stream.disconnect();
     ctx.disconnect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_format_matches_core_byte_width() {
+        assert_eq!(pulse_format(SampleFormat::S16Le), PulseFormat::S16le);
+        assert_eq!(pulse_format(SampleFormat::S24_3Le), PulseFormat::S24le);
+        assert_eq!(pulse_format(SampleFormat::S24Le), PulseFormat::S24_32le);
+        assert_eq!(pulse_format(SampleFormat::S32Le), PulseFormat::S32le);
+
+        for (bits, expected_fmt, expected_pulse, expected_bytes) in [
+            (0u16, SampleFormat::S32Le, PulseFormat::S32le, 4usize),
+            (16, SampleFormat::S16Le, PulseFormat::S16le, 2),
+            (24, SampleFormat::S24Le, PulseFormat::S24_32le, 4),
+            (32, SampleFormat::S32Le, PulseFormat::S32le, 4),
+        ] {
+            let (fmt, _) = core_format_for(bits);
+            assert_eq!(fmt, expected_fmt, "bits={bits}");
+            let pf = pulse_format(fmt);
+            assert_eq!(pf, expected_pulse, "bits={bits}");
+            let spec = Spec {
+                format: pf,
+                rate: 48_000,
+                channels: 1,
+            };
+            assert_eq!(fmt.bytes_per_sample(), expected_bytes, "bits={bits}");
+            assert_eq!(spec.frame_size(), expected_bytes, "bits={bits}");
+        }
+    }
 }

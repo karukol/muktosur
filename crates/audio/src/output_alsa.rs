@@ -168,6 +168,13 @@ pub struct DeviceReservation {
     released: Arc<AtomicBool>,
 }
 
+fn is_owner_reply(reply: &zbus::fdo::RequestNameReply) -> bool {
+    matches!(
+        reply,
+        zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner
+    )
+}
+
 impl DeviceReservation {
     pub fn card_index(&self) -> u32 {
         self.card
@@ -209,16 +216,20 @@ impl DeviceReservation {
             // the holder releases, so the sound server cannot win the
             // name back in the gap between release and our next poll.
             let flags = zbus::fdo::RequestNameFlags::ALLOW_REPLACEMENT;
-            // Fast path: name free?
-            if matches!(
-                conn.request_name_with_flags(name.as_str(), flags).await,
-                Ok(zbus::fdo::RequestNameReply::PrimaryOwner)
-            ) {
-                return Ok(Self {
-                    card,
-                    _conn: conn,
-                    released,
-                });
+            // Fast path: name free? Fail fast on D-Bus errors (e.g. AccessDenied)
+            // instead of polling for 8 seconds.
+            match conn.request_name_with_flags(name.as_str(), flags).await {
+                Ok(reply) if is_owner_reply(&reply) => {
+                    return Ok(Self {
+                        card,
+                        _conn: conn,
+                        released,
+                    });
+                }
+                Err(e) => {
+                    return Err(AcquireError::Unavailable(e.to_string()));
+                }
+                Ok(_) => {}
             }
             // Held by the sound server (with DO_NOT_QUEUE zbus reports
             // this as an Err rather than Ok(Exists)): ask it to release,
@@ -262,7 +273,7 @@ impl DeviceReservation {
                     )));
                 }
                 match conn.request_name_with_flags(name.as_str(), flags).await {
-                    Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {
+                    Ok(ref reply) if is_owner_reply(reply) => {
                         return Ok(Self {
                             card,
                             _conn: conn,
@@ -671,5 +682,14 @@ mod tests {
         assert!(!released.load(Ordering::SeqCst));
         assert!(iface.request_release(RESERVE_PRIORITY + 1));
         assert!(released.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn owner_reply_accepts_primary_and_already_owner() {
+        use zbus::fdo::RequestNameReply;
+        assert!(is_owner_reply(&RequestNameReply::PrimaryOwner));
+        assert!(is_owner_reply(&RequestNameReply::AlreadyOwner));
+        assert!(!is_owner_reply(&RequestNameReply::InQueue));
+        assert!(!is_owner_reply(&RequestNameReply::Exists));
     }
 }

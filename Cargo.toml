@@ -5,7 +5,7 @@ members = ["crates/core", "crates/audio", "crates/app"]
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.89"
 version = "0.1.0"
 
 [profile.release]

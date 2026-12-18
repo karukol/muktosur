@@ -374,6 +374,7 @@ enum LoadMsg {
     },
     Done {
         playlist_id: u64,
+        generation: u64,
     },
     Cover {
         generation: u64,
@@ -408,6 +409,7 @@ struct Playlist {
     close_btn: Button,
     row_popover: PopoverMenu,
     generation: u64,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,7 +441,7 @@ struct App {
     player_ref: std::sync::Arc<std::sync::Mutex<std::sync::Weak<Player>>>,
     playing_playlist_id: Option<u64>,
     playing_track: Option<TrackObject>,
-    pending_autoplay: Option<(u64, usize)>,
+    pending_autoplay: Option<(u64, u64, String)>,
     config: Config,
     play_btn: Button,
     seek_adj: Adjustment,
@@ -474,9 +476,10 @@ struct App {
     cover_gen: u64,
     startup_cued: bool,
     tag_editor: Option<TagEditorWidgets>,
-    /// `(playlist index, item count) -> summary`: item durations never
-    /// mutate in place, so count changes are sufficient cache invalidation.
-    summary_cache: Option<(usize, u32, String)>,
+    /// `(playlist id, generation, item count) -> summary`: item durations never
+    /// mutate in place, so `(id, generation, count)` invalidates on switches,
+    /// rescans, and reloads.
+    summary_cache: Option<(u64, u64, u32, String)>,
     /// Flat track list backing the Library tab (sorted artist/album/title).
     lib_tracks: Vec<TrackObject>,
     lib_autoexpand: bool,
@@ -486,6 +489,7 @@ struct App {
 /// Live widgets of the modal tag editor, kept so the tick can report the
 /// asynchronous write result back into the dialog.
 struct TagEditorWidgets {
+    path: String,
     window: Window,
     status: Label,
     save_btn: Button,
@@ -524,6 +528,10 @@ fn collect_audio_files(root: &Path) -> Vec<PathBuf> {
             out.push(root.to_path_buf());
         }
     } else if root.is_dir() {
+        let mut visited = std::collections::HashSet::new();
+        if let Ok(canon) = std::fs::canonicalize(root) {
+            visited.insert(canon);
+        }
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -531,7 +539,12 @@ fn collect_audio_files(root: &Path) -> Vec<PathBuf> {
                 paths.sort();
                 for p in paths {
                     if p.is_dir() {
-                        stack.push(p);
+                        // Guard against symlink cycles (e.g. `self -> .`).
+                        if let Ok(canon) = std::fs::canonicalize(&p) {
+                            if visited.insert(canon) {
+                                stack.push(p);
+                            }
+                        }
                     } else if is_audio_path(&p) {
                         out.push(p);
                     }
@@ -543,14 +556,15 @@ fn collect_audio_files(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// All audio files under the library roots, deduplicated and sorted
-/// (overlapping roots must not double-list tracks).
+/// All audio files under the library roots, deduplicated (by canonical path
+/// when available) and sorted (overlapping roots/symlinks must not double-list).
 fn collect_library_paths(roots: &[String]) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for root in roots {
         for p in collect_audio_files(Path::new(root)) {
-            if seen.insert(p.clone()) {
+            let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if seen.insert(key) {
                 out.push(p);
             }
         }
@@ -805,10 +819,13 @@ fn bind_row_right_click(
     cell_hit: &Rc<Cell<bool>>,
 ) {
     let click = GestureClick::builder().button(3).build();
-    let item_c = item.clone();
+    let item_w = item.downgrade();
     let sel_c = selection.clone();
     let hit_c = cell_hit.clone();
     click.connect_pressed(move |_, _, _, _| {
+        let Some(item_c) = item_w.upgrade() else {
+            return;
+        };
         let pos = item_c.position();
         if pos != gtk4::INVALID_LIST_POSITION {
             sel_c.select_item(pos, true);
@@ -849,11 +866,13 @@ fn index_factory(selection: SingleSelection, cell_hit: Rc<Cell<bool>>) -> Signal
         bx.append(&num);
         bx.append(&icon);
 
-        let num_pos = num.clone();
+        let num_w = num.downgrade();
         item.connect_position_notify(move |li| {
             let pos = li.position();
             if pos != gtk4::INVALID_LIST_POSITION {
-                num_pos.set_text(&(pos + 1).to_string());
+                if let Some(num_pos) = num_w.upgrade() {
+                    num_pos.set_text(&(pos + 1).to_string());
+                }
             }
         });
         bind_row_right_click(&bx, item, &selection, &cell_hit);
@@ -1006,8 +1025,6 @@ fn library_expander_factory(
         bx.set_margin_start(4);
         bx.set_margin_end(4);
         let expander = gtk4::TreeExpander::new();
-        let row = item.item().and_downcast::<gtk4::TreeListRow>();
-        expander.set_list_row(row.as_ref());
         let icon = Image::from_icon_name("media-playback-start-symbolic");
         icon.set_pixel_size(14);
         icon.add_css_class("playing-icon");
@@ -1024,6 +1041,10 @@ fn library_expander_factory(
         let Some(bx) = item.child().and_downcast::<GtkBox>() else {
             return;
         };
+        if let Some(expander) = bx.first_child().and_downcast::<gtk4::TreeExpander>() {
+            let row = item.item().and_downcast::<gtk4::TreeListRow>();
+            expander.set_list_row(row.as_ref());
+        }
         let Some(icon) = bx.last_child().and_downcast::<Image>() else {
             return;
         };
@@ -1044,6 +1065,11 @@ fn library_expander_factory(
 
     factory.connect_unbind(move |_, item| {
         let item = item.downcast_ref::<gtk4::ListItem>().unwrap();
+        if let Some(bx) = item.child().and_downcast::<GtkBox>() {
+            if let Some(expander) = bx.first_child().and_downcast::<gtk4::TreeExpander>() {
+                expander.set_list_row(None::<&gtk4::TreeListRow>);
+            }
+        }
         if let Some((old_obj, sig)) = active_sigs.borrow_mut().remove(item) {
             old_obj.disconnect(sig);
         }
@@ -1363,23 +1389,33 @@ impl App {
                 rc.borrow_mut().play_track_at(id, position);
             });
         }
-        // Drag & drop audio files/folders onto this playlist.
+        // Drag & drop audio files/folders (single gio::File or multi-file gdk::FileList).
         {
             let rc = rc.clone();
             let target =
-                gtk4::DropTarget::new(gtk4::gio::File::static_type(), gtk4::gdk::DragAction::COPY);
+                gtk4::DropTarget::new(gtk4::glib::Type::INVALID, gtk4::gdk::DragAction::COPY);
+            target.set_types(&[
+                gtk4::gdk::FileList::static_type(),
+                gtk4::gio::File::static_type(),
+            ]);
             target.connect_drop(move |_, value, _, _| {
-                if let Ok(file) = value.get::<gtk4::gio::File>() {
-                    if let Some(path) = file.path() {
-                        let paths = collect_audio_files(&path);
-                        if paths.is_empty() {
-                            return false;
+                let mut collected = Vec::new();
+                if let Ok(list) = value.get::<gtk4::gdk::FileList>() {
+                    for file in list.files() {
+                        if let Some(path) = file.path() {
+                            collected.extend(collect_audio_files(&path));
                         }
-                        rc.borrow_mut().add_paths_to_playlist_id(id, paths);
-                        return true;
+                    }
+                } else if let Ok(file) = value.get::<gtk4::gio::File>() {
+                    if let Some(path) = file.path() {
+                        collected.extend(collect_audio_files(&path));
                     }
                 }
-                false
+                if collected.is_empty() {
+                    return false;
+                }
+                rc.borrow_mut().add_paths_to_playlist_id(id, collected);
+                true
             });
             scrolled.add_controller(target);
         }
@@ -1413,6 +1449,7 @@ impl App {
             close_btn,
             row_popover,
             generation: 0,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         self.sync_tab_close_buttons();
         idx
@@ -1632,6 +1669,7 @@ impl App {
                 close_btn,
                 row_popover,
                 generation: 0,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
             self.sync_tab_close_buttons();
             idx
@@ -1650,7 +1688,16 @@ impl App {
     fn sync_library_tab(&mut self, rc: &Rc<RefCell<App>>) {
         let has_lib = self.library_index().is_some();
         if self.config.library_roots.is_empty() {
-            if has_lib && self.playlists.len() > 1 {
+            if has_lib {
+                if self.playlists.len() <= 1 {
+                    // Never leave an orphaned Library tab as the sole tab when
+                    // all library roots are removed.
+                    self.config.playlists.push(PlaylistData {
+                        name: "Playlist 1".to_string(),
+                        paths: Vec::new(),
+                    });
+                    self.add_playlist(rc, "Playlist 1".to_string());
+                }
                 self.close_playlist_by_id(LIBRARY_PLAYLIST_ID);
             }
             return;
@@ -1722,6 +1769,11 @@ impl App {
             }
         }
         let paths = collect_library_paths(&self.config.library_roots);
+        self.playlists[idx]
+            .cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.playlists[idx].cancel =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.playlists[idx].generation += 1;
         self.lib_tracks.clear();
         self.playlists[idx].store.remove_all();
@@ -1769,6 +1821,9 @@ impl App {
                     p.stop();
                 }
             }
+            self.playlists[idx]
+                .cancel
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.playlists[idx].row_popover.unparent();
             self.notebook.remove_page(Some(idx as u32));
             self.playlists.remove(idx);
@@ -1795,6 +1850,9 @@ impl App {
             return;
         };
         let pid = pl.id;
+        pl.cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        pl.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         pl.generation += 1;
         pl.store.remove_all();
         if let Some(cfg_pl) = self.config.playlists.get_mut(idx) {
@@ -1847,10 +1905,32 @@ impl App {
     }
 
     fn add_paths_to_playlist_id(&mut self, playlist_id: u64, paths: Vec<PathBuf>) {
+        if playlist_id == LIBRARY_PLAYLIST_ID {
+            // Route drops onto the Library tab (including GTK 4.6 fallback)
+            // into `library_roots` rather than corrupting `config.playlists[0]`.
+            self.add_paths_to_library_roots(&paths);
+            return;
+        }
         let Some(idx) = self.playlist_index_by_id(playlist_id) else {
             return;
         };
         self.add_paths_to_playlist(idx, paths);
+    }
+
+    fn add_paths_to_library_roots(&mut self, expanded: &[PathBuf]) {
+        let mut roots: Vec<String> = Vec::new();
+        for p in expanded {
+            if let Some(parent) = p.parent() {
+                roots.push(parent.to_string_lossy().into_owned());
+            }
+        }
+        let before = self.config.library_roots.clone();
+        self.config.library_roots =
+            dedupe_strings(&before.iter().cloned().chain(roots).collect::<Vec<String>>());
+        if self.config.library_roots != before {
+            self.scan_library();
+        }
+        self.dirty = true;
     }
 
     fn add_paths_to_active(&mut self, paths: Vec<PathBuf>) {
@@ -1868,19 +1948,7 @@ impl App {
             .is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID)
         {
             // Files added to the Library become roots (their folders).
-            let mut roots: Vec<String> = Vec::new();
-            for p in &expanded {
-                if let Some(parent) = p.parent() {
-                    roots.push(parent.to_string_lossy().into_owned());
-                }
-            }
-            let before = self.config.library_roots.clone();
-            self.config.library_roots =
-                dedupe_strings(&before.iter().cloned().chain(roots).collect::<Vec<String>>());
-            if self.config.library_roots != before {
-                self.scan_library();
-            }
-            self.dirty = true;
+            self.add_paths_to_library_roots(&expanded);
             return;
         }
         self.add_paths_to_playlist(idx, expanded);
@@ -1894,10 +1962,28 @@ impl App {
         if expanded.is_empty() {
             return;
         }
-        let idx = self.active_idx();
+        // Never append external files into the Library placeholder tab.
+        let mut idx = self.active_idx();
+        if self
+            .playlists
+            .get(idx)
+            .is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID)
+        {
+            if let Some(other) = self
+                .playlists
+                .iter()
+                .position(|p| p.id != LIBRARY_PLAYLIST_ID)
+            {
+                idx = other;
+                self.notebook.set_current_page(Some(idx as u32));
+            } else {
+                return;
+            }
+        }
         let pid = self.playlists[idx].id;
-        let start_idx = self.playlists[idx].store.n_items() as usize;
-        self.pending_autoplay = Some((pid, start_idx));
+        let target_gen = self.playlists[idx].generation;
+        let first_path = expanded[0].to_string_lossy().into_owned();
+        self.pending_autoplay = Some((pid, target_gen, first_path));
         self.startup_cued = true;
         self.add_paths_to_playlist(idx, expanded);
     }
@@ -1921,6 +2007,7 @@ impl App {
         }
         let generation = self.playlists[idx].generation;
         let playlist_id = self.playlists[idx].id;
+        let cancel = self.playlists[idx].cancel.clone();
         let tx = self.load_tx.clone();
         std::thread::spawn(move || {
             let mut covered: std::collections::HashSet<PathBuf> = Default::default();
@@ -1928,6 +2015,9 @@ impl App {
             // regardless of alphabetical ordering in `paths`.
             let mut cue_sheets = std::collections::HashMap::new();
             for p in &paths {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let is_cue = p
                     .extension()
                     .and_then(|e| e.to_str())
@@ -1944,6 +2034,9 @@ impl App {
                 }
             }
             for p in &paths {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
                 let ext = p
                     .extension()
                     .map(|e| e.to_string_lossy().to_lowercase())
@@ -1952,6 +2045,9 @@ impl App {
                     if let Some(sheet) = cue_sheets.get(p) {
                         let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                         for cue_file in &sheet.files {
+                            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
                             let audio_path = dir.join(&cue_file.file);
                             covered.insert(audio_path.clone());
                             expand_cue_file(
@@ -1973,6 +2069,9 @@ impl App {
                         Ok(text) => {
                             let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
                             for entry in muktosur_audio::library::parse_m3u8(&text, &dir) {
+                                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return;
+                                }
                                 if covered.contains(&entry.path) {
                                     continue;
                                 }
@@ -1996,7 +2095,12 @@ impl App {
                 covered.insert(p.clone());
                 send_metadata_track(&tx, playlist_id, generation, p, None);
             }
-            let _ = tx.send(LoadMsg::Done { playlist_id });
+            if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = tx.send(LoadMsg::Done {
+                    playlist_id,
+                    generation,
+                });
+            }
         });
         self.dirty = true;
     }
@@ -2208,13 +2312,15 @@ impl App {
             return String::new();
         };
         let is_library = pl.id == LIBRARY_PLAYLIST_ID;
+        let cache_id = pl.id;
+        let cache_gen = pl.generation;
         let count = if is_library {
             self.lib_tracks.len() as u32
         } else {
             pl.store.n_items()
         };
-        if let Some((cached_idx, cached_count, text)) = &self.summary_cache {
-            if *cached_idx == idx && *cached_count == count {
+        if let Some((cid, cgen, cached_count, text)) = &self.summary_cache {
+            if *cid == cache_id && *cgen == cache_gen && *cached_count == count {
                 return text.clone();
             }
         }
@@ -2249,7 +2355,7 @@ impl App {
             let noun = if count == 1 { "track" } else { "tracks" };
             format!("{count} {noun} ({dur})")
         };
-        self.summary_cache = Some((idx, count, text.clone()));
+        self.summary_cache = Some((cache_id, cache_gen, count, text.clone()));
         text
     }
 
@@ -2484,7 +2590,16 @@ impl App {
                         }
                     }
                 }
-                Ok(LoadMsg::Done { playlist_id }) => {
+                Ok(LoadMsg::Done {
+                    playlist_id,
+                    generation,
+                }) => {
+                    let matches_gen = self
+                        .playlist_index_by_id(playlist_id)
+                        .is_some_and(|idx| self.playlists[idx].generation == generation);
+                    if !matches_gen {
+                        continue;
+                    }
                     self.dirty = true;
                     if playlist_id == LIBRARY_PLAYLIST_ID {
                         self.rebuild_library_tree();
@@ -2501,12 +2616,20 @@ impl App {
                             }
                             self.startup_cued = true;
                         }
-                    } else if let Some((pid, start_idx)) = self.pending_autoplay {
-                        if pid == playlist_id {
+                    } else if let Some((pid, target_gen, target_path)) =
+                        self.pending_autoplay.clone()
+                    {
+                        if pid == playlist_id && target_gen == generation {
                             self.pending_autoplay = None;
                             if let Some(idx) = self.playlist_index_by_id(pid) {
                                 let items = self.store_queue_items(idx);
-                                if start_idx < items.len() {
+                                if !items.is_empty() {
+                                    let start_idx = items
+                                        .iter()
+                                        .position(|it| {
+                                            it.path.to_string_lossy() == target_path
+                                        })
+                                        .unwrap_or(0);
                                     self.playing_playlist_id = Some(pid);
                                     let obj = self.playlists[idx]
                                         .sort_model
@@ -2737,6 +2860,14 @@ impl App {
                         self.mpris_index = cur_idx;
                     }
                 }
+            } else if self.mpris_index.is_some() {
+                self.cover_gen += 1;
+                self.cover_pic.set_paintable(None::<&gtk4::gdk::Paintable>);
+                self.cover_pic.set_visible(false);
+                self.mpris_index = None;
+                if let Some(m) = &self.mpris {
+                    m.set_position(0, rate);
+                }
             }
             self.last_index = cur_idx;
             if state != self.last_state {
@@ -2761,16 +2892,28 @@ impl App {
     /// (and force an MPRIS metadata resend if the playing track changed),
     /// or report the error back into the still-open dialog.
     fn on_tag_written(&mut self, path_str: &str, saved: Option<TagUpdate>, error: Option<String>) {
-        let Some(ed) = self.tag_editor.take() else {
-            return;
+        // Only touch the open dialog if it is still editing this exact path;
+        // never let a late result from a closed dialog close/overwrite another.
+        let matching_ed = if self
+            .tag_editor
+            .as_ref()
+            .is_some_and(|ed| ed.path == path_str)
+        {
+            self.tag_editor.take()
+        } else {
+            None
         };
         if let Some(e) = error {
-            ed.status.set_text(&format!("Failed to write tags: {e}"));
-            ed.save_btn.set_sensitive(true);
-            for entry in &ed.entries {
-                entry.set_sensitive(true);
+            if let Some(ed) = matching_ed {
+                ed.status.set_text(&format!("Failed to write tags: {e}"));
+                ed.save_btn.set_sensitive(true);
+                for entry in &ed.entries {
+                    entry.set_sensitive(true);
+                }
+                self.tag_editor = Some(ed);
+            } else {
+                eprintln!("muktosur: failed to write tags for {path_str}: {e}");
             }
-            self.tag_editor = Some(ed);
             return;
         }
         let update = saved.unwrap_or_default();
@@ -2787,6 +2930,9 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.path() == path_str);
         for pl in &self.playlists {
+            if pl.id == LIBRARY_PLAYLIST_ID {
+                continue;
+            }
             let n = pl.store.n_items();
             for i in 0..n {
                 if let Some(obj) = pl.store.item(i).and_downcast::<TrackObject>() {
@@ -2795,25 +2941,38 @@ impl App {
                         obj.set_artist(new_artist.clone());
                         obj.set_album(new_album.clone());
                         pl.store.items_changed(i, 1, 1);
-                        if playing_matches {
-                            self.np_title_label.set_text(&new_title);
-                            let np_artist = [new_artist.as_str(), new_album.as_str()]
-                                .into_iter()
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" \u{2022} ");
-                            self.np_artist_label.set_text(&np_artist);
-                        }
                     }
                 }
             }
             pl.filter.changed(FilterChange::Different);
         }
+        // Always keep Library tab tracks in sync (even when edited from a playlist).
+        let mut lib_changed = false;
+        for obj in &self.lib_tracks {
+            if obj.path() == path_str && obj.cue_start() == 0 && obj.cue_end() == 0 {
+                obj.set_title(new_title.clone());
+                obj.set_artist(new_artist.clone());
+                obj.set_album(new_album.clone());
+                lib_changed = true;
+            }
+        }
+        if lib_changed {
+            self.rebuild_library_tree();
+        }
         if playing_matches {
+            self.np_title_label.set_text(&new_title);
+            let np_artist = [new_artist.as_str(), new_album.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" \u{2022} ");
+            self.np_artist_label.set_text(&np_artist);
             // Force the tick to resend MPRIS metadata for the edited track.
             self.mpris_index = None;
         }
-        ed.window.close();
+        if let Some(ed) = matching_ed {
+            ed.window.close();
+        }
     }
 
     fn select_current_row(&mut self, full_index: usize) {
@@ -2821,6 +2980,30 @@ impl App {
             return;
         };
         let pl = &self.playlists[idx];
+        #[cfg(feature = "gtk4-modern")]
+        if pl.id == LIBRARY_PLAYLIST_ID {
+            let Some(track) = self.lib_tracks.get(full_index) else {
+                return;
+            };
+            for i in 0..pl.filter_model.n_items() {
+                let matches = pl
+                    .filter_model
+                    .item(i)
+                    .and_downcast::<gtk4::TreeListRow>()
+                    .and_then(|r| r.item())
+                    .and_downcast::<LibraryNode>()
+                    .and_then(|n| n.track())
+                    .is_some_and(|t| &t == track);
+                if matches {
+                    if pl.selection.selected() != i {
+                        pl.selection.select_item(i, true);
+                        pl.view.scroll_to(i, None, ListScrollFlags::SELECT, None);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
         let Some(target_obj) = pl.sort_model.item(full_index as u32) else {
             return;
         };
@@ -2842,9 +3025,15 @@ impl App {
     }
 
     fn hot_swap_player(&mut self) {
-        let (prev_state, prev_idx, prev_pos) = match &self.player {
-            Some(p) => (p.state(), p.current_index(), p.position_frames()),
-            None => (PlayerState::Stopped, None, 0),
+        let (prev_state, prev_idx, prev_pos, prev_repeat, prev_shuffle) = match &self.player {
+            Some(p) => (
+                p.state(),
+                p.current_index(),
+                p.position_frames(),
+                p.repeat_mode(),
+                p.shuffle(),
+            ),
+            None => (PlayerState::Stopped, None, 0, RepeatMode::Off, false),
         };
         let playing_idx = self.playing_playlist_idx();
 
@@ -2855,6 +3044,8 @@ impl App {
         }
 
         let new_player = make_player(&self.config);
+        new_player.set_repeat(prev_repeat);
+        new_player.set_shuffle(prev_shuffle);
         if let Ok(mut slot) = self.player_ref.lock() {
             *slot = std::sync::Arc::downgrade(&new_player);
         }
@@ -3285,8 +3476,8 @@ struct EqEditor {
     app: Rc<RefCell<App>>,
     rows_box: glib::WeakRef<GtkBox>,
     bands: Rc<RefCell<Vec<EqBand>>>,
-    preset_dropdown: DropDown,
-    status_label: Label,
+    preset_dropdown: glib::WeakRef<DropDown>,
+    status_label: glib::WeakRef<Label>,
     updating: Rc<Cell<bool>>,
     col_kind: SizeGroup,
     col_freq: SizeGroup,
@@ -3308,10 +3499,18 @@ impl EqEditor {
     }
 
     fn sync_preset_dropdown(&self) {
-        let idx = eq_preset_index(&self.bands.borrow());
-        self.updating.set(true);
-        self.preset_dropdown.set_selected(idx);
-        self.updating.set(false);
+        if let Some(dd) = self.preset_dropdown.upgrade() {
+            let idx = eq_preset_index(&self.bands.borrow());
+            self.updating.set(true);
+            dd.set_selected(idx);
+            self.updating.set(false);
+        }
+    }
+
+    fn set_status(&self, text: &str) {
+        if let Some(lbl) = self.status_label.upgrade() {
+            lbl.set_text(text);
+        }
     }
 
     fn update_count_status(&self) {
@@ -3321,7 +3520,7 @@ impl EqEditor {
             1 => "1 band".to_string(),
             n => format!("{n} bands"),
         };
-        self.status_label.set_text(&text);
+        self.set_status(&text);
     }
 
     fn rebuild(&self) {
@@ -3577,8 +3776,8 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         app: rc.clone(),
         rows_box: eq_rows_box.downgrade(),
         bands: eq_bands_current.clone(),
-        preset_dropdown: eq_dropdown.clone(),
-        status_label: eq_status.clone(),
+        preset_dropdown: eq_dropdown.downgrade(),
+        status_label: eq_status.downgrade(),
         updating: eq_updating.clone(),
         col_kind: col_kind.clone(),
         col_freq: col_freq.clone(),
@@ -3629,17 +3828,17 @@ fn open_settings(rc: Rc<RefCell<App>>) {
                         ed2.sync_preset_dropdown();
                         ed2.rebuild();
                         if let Some(note) = note {
-                            ed2.status_label.set_text(&note);
+                            ed2.set_status(&note);
                         }
                     }
                     Err(e) => {
                         eprintln!("muktosur: AutoEq import: {e}");
-                        ed2.status_label.set_text(&format!("Import error: {e}"));
+                        ed2.set_status(&format!("Import error: {e}"));
                     }
                 },
                 Err(e) => {
                     eprintln!("muktosur: AutoEq read error: {e}");
-                    ed2.status_label.set_text(&format!("Read error: {e}"));
+                    ed2.set_status(&format!("Read error: {e}"));
                 }
             };
             #[cfg(feature = "gtk4-modern")]
@@ -3676,8 +3875,7 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         let ed = eq_editor.clone();
         add_band_btn.connect_clicked(move |_| {
             if ed.bands.borrow().len() >= MAX_EQ_BANDS {
-                ed.status_label
-                    .set_text(&format!("Maximum {MAX_EQ_BANDS} bands"));
+                ed.set_status(&format!("Maximum {MAX_EQ_BANDS} bands"));
                 return;
             }
             ed.bands
@@ -3885,12 +4083,25 @@ fn open_settings(rc: Rc<RefCell<App>>) {
         // restore the persisted bands unless Apply happened.
         let rc3 = rc.clone();
         let applied = eq_applied.clone();
+        let ed_close = eq_editor.clone();
         window.connect_close_request(move |_| {
             if !applied.get() {
                 if let Ok(app) = rc3.try_borrow() {
                     if let Some(p) = &app.player {
                         p.set_eq(app.config.eq_bands.clone());
                     }
+                }
+            }
+            // Release all SizeGroup strong widget refs to avoid leaking EQ rows.
+            for sg in [
+                &ed_close.col_kind,
+                &ed_close.col_freq,
+                &ed_close.col_q,
+                &ed_close.col_gain,
+                &ed_close.col_remove,
+            ] {
+                for w in sg.widgets() {
+                    sg.remove_widget(&w);
                 }
             }
             Propagation::Proceed
@@ -4087,17 +4298,28 @@ fn open_rename_playlist_dialog(rc: Rc<RefCell<App>>) {
 /// Confirmation before clearing a playlist (it also stops playback when
 /// the cleared playlist is the playing one, and persists within ~1 s).
 fn confirm_clear_playlist(rc: Rc<RefCell<App>>) {
-    let (main_window, count, name) = {
+    let (main_window, count, name, is_library) = {
         let app = rc.borrow();
         let idx = app.active_idx();
         let pl = app.playlists.get(idx);
+        let is_lib = pl.is_some_and(|p| p.id == LIBRARY_PLAYLIST_ID);
+        let count = if is_lib {
+            app.lib_tracks.len() as u32
+        } else {
+            pl.map(|p| p.store.n_items()).unwrap_or(0)
+        };
         (
             app.window.clone(),
-            pl.map(|p| p.store.n_items()).unwrap_or(0),
+            count,
             pl.map(|p| p.tab_label.text().to_string())
                 .unwrap_or_default(),
+            is_lib,
         )
     };
+    if is_library {
+        rc.borrow_mut().scan_library();
+        return;
+    }
     if count == 0 {
         return;
     }
@@ -4157,9 +4379,19 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
     let selected = {
         let app = rc.borrow();
         let idx = app.active_idx();
-        app.playlists
-            .get(idx)
-            .and_then(|pl| pl.selection.selected_item().and_downcast::<TrackObject>())
+        app.playlists.get(idx).and_then(|pl| {
+            let item = pl.selection.selected_item()?;
+            #[cfg(feature = "gtk4-modern")]
+            if pl.id == LIBRARY_PLAYLIST_ID {
+                return item
+                    .downcast::<gtk4::TreeListRow>()
+                    .ok()
+                    .and_then(|r| r.item())
+                    .and_downcast::<LibraryNode>()
+                    .and_then(|n| n.track());
+            }
+            item.downcast::<TrackObject>().ok()
+        })
     };
     let Some(track) = selected else {
         return;
@@ -4202,7 +4434,7 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
     status_label.add_css_class("dim-label");
     if is_cue {
         status_label.set_text(
-            "CUE segment: tags belong to the whole audio file and cannot be              edited per-segment here. Edit the file's own row instead.",
+            "CUE segment: tags belong to the whole audio file and cannot be edited per-segment here. Edit the file's own row instead.",
         );
     } else if is_playing_now {
         status_label.set_text("This file is currently playing. Stop playback to edit its tags.");
@@ -4334,13 +4566,22 @@ fn open_tag_editor(rc: Rc<RefCell<App>>) {
 
     {
         let rc2 = rc.clone();
+        let ed_path = track.path();
+        let ed_path_close = ed_path.clone();
         window.connect_close_request(move |_| {
             if let Ok(mut app) = rc2.try_borrow_mut() {
-                app.tag_editor = None;
+                if app
+                    .tag_editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.path == ed_path_close)
+                {
+                    app.tag_editor = None;
+                }
             }
             Propagation::Proceed
         });
         rc.borrow_mut().tag_editor = Some(TagEditorWidgets {
+            path: ed_path,
             window: window.clone(),
             status: status_label.clone(),
             save_btn: save_btn.clone(),
@@ -4630,7 +4871,12 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
 
     let player = make_player(&config);
     let player_ref = std::sync::Arc::new(std::sync::Mutex::new(std::sync::Arc::downgrade(&player)));
-    let mpris = MprisHandle::spawn(player_ref.clone());
+    let init_lin_vol = if config.volume_db <= -39.9 {
+        0.0
+    } else {
+        db_to_gain_pub(config.volume_db)
+    };
+    let mpris = MprisHandle::spawn(player_ref.clone(), init_lin_vol);
 
     let (load_tx, load_rx) = std::sync::mpsc::channel();
     let search_query = Rc::new(RefCell::new(String::new()));
@@ -4727,7 +4973,7 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
             .active_playlist
             .min(app.playlists.len().saturating_sub(1));
         app.notebook.set_current_page(Some(active as u32));
-        if let Some(pl) = saved.get(active) {
+        if let Some(pl) = app.config.playlists.get(active) {
             // CUE/M3U entries expand asynchronously in the loader; the
             // tick handler cues the queue from the store once loaded.
             let first_is_playlist_file = pl
@@ -4963,13 +5209,9 @@ fn build(app: &Application) -> Rc<RefCell<App>> {
         let rc2 = rc.clone();
         search_entry.connect_search_changed(move |entry| {
             let text = entry.text().to_string();
-            let idx = {
-                let app = rc2.borrow_mut();
-                *app.search_query.borrow_mut() = text;
-                app.active_idx()
-            };
             let app = rc2.borrow();
-            if let Some(pl) = app.playlists.get(idx) {
+            *app.search_query.borrow_mut() = text;
+            for pl in &app.playlists {
                 pl.filter.changed(FilterChange::Different);
             }
         });
@@ -5045,9 +5287,9 @@ fn db_to_gain_pub(db: f64) -> f64 {
 }
 
 fn format_sample_rate_khz(rate: u32) -> String {
-    if rate >= 1000 && rate % 1000 == 0 {
+    if rate >= 1000 && rate.is_multiple_of(1000) {
         format!("{} kHz", rate / 1000)
-    } else if rate >= 1000 && rate % 100 == 0 {
+    } else if rate >= 1000 && rate.is_multiple_of(100) {
         format!("{:.1} kHz", rate as f64 / 1000.0)
     } else {
         format!("{rate} Hz")
@@ -5185,5 +5427,22 @@ mod tests {
             classify_status_badge(true, false, 96_000, 96_000),
             ("DSP ACTIVE", StatusBadgeKind::DspActive)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_audio_files_handles_symlink_cycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "muktosur-gui-cycle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.flac");
+        std::fs::write(&file, b"").unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        let found = collect_audio_files(&dir);
+        assert_eq!(found, vec![file]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

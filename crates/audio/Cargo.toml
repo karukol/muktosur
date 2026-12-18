@@ -13,7 +13,7 @@ alsa = ["dep:alsa", "dep:zbus"]
 pulse = ["dep:libpulse-binding"]
 # Native PipeWire backend; needs libpipewire-0.3-dev and libclang-dev
 pipewire = ["dep:pipewire"]
-pipewire-0_3_49 = ["pipewire/v0_3_49"]
+pipewire-0_3_49 = ["pipewire?/v0_3_49"]
 # Opus (Ogg) via the sister symphonia-opus pure-Rust decoder
 opus = ["dep:symphonia-opus"]
 # WavPack via the sister symphonia-codec-wavpack decoder

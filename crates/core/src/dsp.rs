@@ -37,14 +37,22 @@ pub fn replaygain_linear(
         ReplayGainMode::Track => track_db.or(album_db),
         ReplayGainMode::Album => album_db.or(track_db),
     };
-    let Some(db) = selected else {
+    let Some(db) = selected.filter(|v| v.is_finite()) else {
         return 1.0;
     };
-    let mut gain = db_to_gain(preamp_db + db);
+    let preamp = if preamp_db.is_finite() {
+        preamp_db
+    } else {
+        0.0
+    };
+    let mut gain = db_to_gain(preamp + db);
     if let Some(p) = peak {
-        if p > 0.0 {
+        if p.is_finite() && p > 0.0 {
             gain = gain.min(1.0 / p);
         }
+    }
+    if !gain.is_finite() {
+        return 1.0;
     }
     gain.clamp(0.0, 4.0)
 }
@@ -189,13 +197,13 @@ impl Biquad {
         if !sample_rate.is_finite()
             || !freq_hz.is_finite()
             || sample_rate <= 0.0
-            || freq_hz <= 0.0
+            || freq_hz < 1.0
             || freq_hz >= sample_rate * 0.499
         {
             return None;
         }
         let q = if q.is_finite() && q > 0.0 {
-            q.max(0.01)
+            q.clamp(0.01, 100.0)
         } else {
             std::f64::consts::FRAC_1_SQRT_2
         };
@@ -352,8 +360,9 @@ impl Biquad {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EqBandKind {
+    #[default]
     Peaking,
     LowShelf,
     HighShelf,
@@ -362,11 +371,18 @@ pub enum EqBandKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct EqBand {
     pub kind: EqBandKind,
     pub freq_hz: f64,
     pub q: f64,
     pub gain_db: f64,
+}
+
+impl Default for EqBand {
+    fn default() -> Self {
+        Self::peaking(1000.0, 1.0, 0.0)
+    }
 }
 
 impl EqBand {
@@ -435,10 +451,17 @@ impl ParametricEq {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CrossfeedConfig {
     /// Feed reduction in dB (e.g. -6 for the classic Bauer setting).
     pub feed_db: f64,
     pub cutoff_hz: f64,
+}
+
+impl Default for CrossfeedConfig {
+    fn default() -> Self {
+        Self::medium()
+    }
 }
 
 impl CrossfeedConfig {
@@ -462,19 +485,35 @@ pub struct Crossfeed {
 
 impl Crossfeed {
     pub fn new(sample_rate: f64, config: &CrossfeedConfig) -> Self {
-        let alpha = 1.0 - (-2.0 * std::f64::consts::PI * config.cutoff_hz / sample_rate).exp();
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !config.cutoff_hz.is_finite()
+            || !config.feed_db.is_finite()
+        {
+            return Self {
+                lp_l: 0.0,
+                lp_r: 0.0,
+                alpha: 0.0,
+                feed: 0.0,
+            };
+        }
+        let max_cutoff = (sample_rate * 0.499).max(1.0);
+        let cutoff = config.cutoff_hz.clamp(1.0, max_cutoff);
+        let feed_db = config.feed_db.clamp(-60.0, 0.0);
+        let alpha = (1.0 - (-2.0 * std::f64::consts::PI * cutoff / sample_rate).exp())
+            .clamp(0.0, 1.0);
         Self {
             lp_l: 0.0,
             lp_r: 0.0,
             alpha,
-            feed: db_to_gain(config.feed_db),
+            feed: db_to_gain(feed_db),
         }
     }
 
     /// Process interleaved stereo f64 in place. No-op layouts other
     /// than stereo are the caller's responsibility to avoid.
     pub fn process_stereo(&mut self, samples: &mut [f64]) {
-        for frame in samples.chunks_exact_mut(2) {
+        for frame in samples.as_chunks_mut::<2>().0 {
             let (l, r) = (frame[0], frame[1]);
             self.lp_r += self.alpha * (r - self.lp_r);
             self.lp_l += self.alpha * (l - self.lp_l);
@@ -492,6 +531,7 @@ impl Crossfeed {
 /// Graphic and measured target curves are fitted onto log-spaced peaking filters
 /// compensating for biquad skirt overlap.
 pub fn parse_autoeq(text: &str) -> Result<Vec<EqBand>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut bands = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -504,10 +544,10 @@ pub fn parse_autoeq(text: &str) -> Result<Vec<EqBand>, String> {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let kind = tokens.iter().find_map(|t| match *t {
             "PK" => Some(EqBandKind::Peaking),
-            "HS" => Some(EqBandKind::HighShelf),
-            "LS" => Some(EqBandKind::LowShelf),
-            "LP" => Some(EqBandKind::LowPass),
-            "HP" => Some(EqBandKind::HighPass),
+            "HS" | "HSC" => Some(EqBandKind::HighShelf),
+            "LS" | "LSC" => Some(EqBandKind::LowShelf),
+            "LP" | "LPQ" => Some(EqBandKind::LowPass),
+            "HP" | "HPQ" => Some(EqBandKind::HighPass),
             _ => None,
         });
         let Some(kind) = kind else { continue };
@@ -598,20 +638,41 @@ fn parse_measured_curve(text: &str) -> Result<Vec<(f64, f64)>, String> {
         if cols.len() < 2 {
             continue;
         }
-        // Detect named AutoEq CSV headers cleanly.
-        if cols[0].parse::<f64>().is_err() {
+        // Detect named AutoEq CSV headers cleanly (ignore non-header preamble lines,
+        // and once latched check `freq_col` so headers where `freq_col != 0` work).
+        let is_data_row = if saw_header {
+            cols.get(freq_col).is_some_and(|c| c.parse::<f64>().is_ok())
+        } else {
+            cols[0].parse::<f64>().is_ok()
+        };
+        if !is_data_row {
             if !saw_header {
+                let mut matched = false;
                 for (i, name) in cols.iter().enumerate() {
                     match name.to_ascii_lowercase().as_str() {
-                        "frequency" | "freq" | "freq_hz" | "hz" => freq_col = i,
-                        "equalization" | "eq" | "gain" | "gain_db" => eq_col = Some(i),
-                        "raw" | "measured" => raw_col = Some(i),
-                        "target" => target_col = Some(i),
+                        "frequency" | "freq" | "freq_hz" | "hz" => {
+                            freq_col = i;
+                            matched = true;
+                        }
+                        "equalization" | "eq" | "gain" | "gain_db" => {
+                            eq_col = Some(i);
+                            matched = true;
+                        }
+                        "raw" | "measured" => {
+                            raw_col = Some(i);
+                            matched = true;
+                        }
+                        "target" => {
+                            target_col = Some(i);
+                            matched = true;
+                        }
                         _ => {}
                     }
                 }
-                saw_header = true;
-                header_cols = cols.len();
+                if matched {
+                    saw_header = true;
+                    header_cols = cols.len();
+                }
             }
             continue;
         }
@@ -830,8 +891,14 @@ mod tests {
             &mut out,
         );
         let peak = out.iter().map(|v| (*v as i64).abs()).max().unwrap_or(0);
-        // Negative full scale legitimately reaches -2^31 (i32::MIN).
-        assert!(peak <= 2_147_483_648i64, "limited peak {peak}");
+        // Check waveform proportionality (hard clipping would flatten sin(pi/4)
+        // to ~1.0 × peak instead of preserving ~0.707 × peak).
+        let eighth = (out[n / 8] as i64).abs() as f64;
+        let ratio = eighth / peak as f64;
+        assert!(
+            (ratio - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02,
+            "limiter must scale proportionally instead of clipping (ratio={ratio})"
+        );
         assert!(
             peak > (i32::MAX / 2) as i64,
             "limiter should use the range, peak {peak}"
@@ -1062,5 +1129,38 @@ mod tests {
         assert_eq!(b.magnitude_db(48_000.0, f64::NAN), 0.0);
         assert_eq!(b.magnitude_db(1.0, 0.5), 0.0);
         assert!(b.magnitude_db(48_000.0, 1000.0).is_finite());
+    }
+
+    #[test]
+    fn replaygain_rejects_non_finite_values() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let g = replaygain_linear(Some(bad), None, None, 0.0, ReplayGainMode::Track);
+            assert_eq!(g, 1.0, "bad track_db={bad}");
+            let g = replaygain_linear(Some(bad), None, Some(0.9), 0.0, ReplayGainMode::Track);
+            assert_eq!(g, 1.0, "bad track_db={bad} with peak");
+            let g = replaygain_linear(Some(-6.0), None, Some(bad), 0.0, ReplayGainMode::Track);
+            assert!(g.is_finite() && (g - db_to_gain(-6.0)).abs() < 1e-6);
+            let g = replaygain_linear(Some(-6.0), None, None, bad, ReplayGainMode::Track);
+            assert!(g.is_finite() && (g - db_to_gain(-6.0)).abs() < 1e-6);
+        }
+        // Extreme finite sum overflowing powf to +inf must fall back to 1.0.
+        assert_eq!(
+            replaygain_linear(Some(1e5), None, None, 0.0, ReplayGainMode::Track),
+            1.0
+        );
+    }
+
+    #[test]
+    fn autoeq_strips_bom_supports_aliases_and_skips_preamble() {
+        let apo = "\u{feff}Filter 1: ON LSC Fc 100 Hz Gain 3.0 dB Q 0.707\n\
+                   Filter 2: ON HSC Fc 8000 Hz Gain -2.0 dB Q 0.707\n";
+        let bands = parse_autoeq(apo).unwrap();
+        assert_eq!(bands.len(), 2);
+        assert_eq!(bands[0].kind, EqBandKind::LowShelf);
+        assert_eq!(bands[1].kind, EqBandKind::HighShelf);
+
+        let csv = "Device: HD650\nlabel,frequency,equalization\nrow1,100,-2.0\nrow2,1000,0.0\nrow3,8000,3.0\n";
+        let curve = parse_autoeq(csv).unwrap();
+        assert!(!curve.is_empty());
     }
 }

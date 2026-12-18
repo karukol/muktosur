@@ -229,6 +229,11 @@ struct Shared {
     gapless_loading: AtomicBool,
     format_drain: AtomicBool,
     output_ready: AtomicBool,
+    /// True while `decode_thread` is inside a guarded `producer.push` call
+    /// for the current epoch. `output_thread` waits for this to clear before
+    /// draining the ring on an epoch bump so no stale sample can leak past
+    /// the drain (eliminating the check-then-push TOCTOU).
+    producer_in_push: AtomicBool,
     shutdown: AtomicBool,
     error: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
@@ -270,6 +275,7 @@ impl Shared {
             gapless_loading: AtomicBool::new(false),
             format_drain: AtomicBool::new(false),
             output_ready: AtomicBool::new(true),
+            producer_in_push: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             error: Mutex::new(None),
             last_error: Mutex::new(None),
@@ -326,9 +332,6 @@ impl Shared {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
-    }
-    fn has_pending_info(&self) -> bool {
-        self.pending_info.lock().ok().and_then(|g| *g).is_some()
     }
     fn clear_pending_info(&self) {
         if let Ok(mut slot) = self.pending_info.lock() {
@@ -610,25 +613,49 @@ impl ResamplerWrapper {
 
 /// Push samples into the ring, aborting the moment the epoch moves
 /// or shutdown is requested. Returns false if aborted.
+///
+/// Uses `shared.producer_in_push` (Dekker-style `SeqCst` handshake with
+/// `output_thread`'s epoch drain) so a preemption between the epoch check
+/// and `producer.push` can never leak a stale sample into the next epoch.
 fn push_to_ring(
     producer: &mut Producer<i32>,
     samples: &[i32],
     shared: &Shared,
     seen_epoch: u64,
 ) -> bool {
-    for &sample in samples {
-        if shared.epoch.load(Ordering::SeqCst) != seen_epoch
-            || shared.shutdown.load(Ordering::SeqCst)
-        {
-            return false;
+    struct PushGuard<'a>(&'a AtomicBool);
+    impl Drop for PushGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
         }
-        while producer.push(sample).is_err() {
+    }
+    for &sample in samples {
+        loop {
+            shared.producer_in_push.store(true, Ordering::SeqCst);
+            let guard = PushGuard(&shared.producer_in_push);
             if shared.epoch.load(Ordering::SeqCst) != seen_epoch
                 || shared.shutdown.load(Ordering::SeqCst)
             {
                 return false;
             }
-            std::thread::yield_now();
+            if producer.push(sample).is_ok() {
+                break;
+            }
+                // Ring is full: release the guard while yielding (or sleeping
+                // briefly when paused to avoid a 100% CPU spin).
+                drop(guard);
+                while producer.is_full() {
+                    if shared.epoch.load(Ordering::SeqCst) != seen_epoch
+                        || shared.shutdown.load(Ordering::SeqCst)
+                    {
+                        return false;
+                    }
+                    if shared.paused.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
         }
     }
     true
@@ -686,7 +713,8 @@ fn decode_thread(
                         production_channels = ch;
                         frames_timeline = 0;
                         source_timeline = start.unwrap_or(0);
-                        buf.resize(CHUNK_FRAMES * ch, 0);
+                        let decode_frames = CHUNK_FRAMES.min((RING_CAPACITY / ch).max(1));
+                        buf.resize(decode_frames * ch, 0);
                         match start {
                             Some(s) => match d.seek(s) {
                                 Ok(()) => {
@@ -755,6 +783,10 @@ fn decode_thread(
                             let _ = evt_tx.send(DecodeEvent::SeekDone { epoch: seen_epoch });
                         }
                         Err(e) => {
+                            production_finished = true;
+                            if shared.epoch.load(Ordering::SeqCst) == seen_epoch {
+                                shared.decode_eof.store(true, Ordering::SeqCst);
+                            }
                             let _ = evt_tx.send(DecodeEvent::Failed {
                                 msg: e.to_string(),
                                 epoch: seen_epoch,
@@ -787,6 +819,13 @@ fn decode_thread(
                             Some(s) => d.seek(s),
                             None => Ok(()),
                         };
+                        if epoch != seen_epoch
+                            || shared.epoch.load(Ordering::SeqCst) != epoch
+                            || shared.shutdown.load(Ordering::SeqCst)
+                        {
+                            shared.gapless_loading.store(false, Ordering::SeqCst);
+                            continue;
+                        }
                         match seek_result {
                             Ok(()) => {
                                 let need_reopen = shared
@@ -867,7 +906,9 @@ fn decode_thread(
                             }
                             Err(e) => {
                                 production_finished = true;
-                                shared.decode_eof.store(true, Ordering::SeqCst);
+                                if shared.epoch.load(Ordering::SeqCst) == seen_epoch {
+                                    shared.decode_eof.store(true, Ordering::SeqCst);
+                                }
                                 let _ = evt_tx.send(DecodeEvent::Failed {
                                     msg: e.to_string(),
                                     epoch: seen_epoch,
@@ -879,6 +920,10 @@ fn decode_thread(
                         }
                     }
                     Err(e) => {
+                        if epoch != seen_epoch || shared.epoch.load(Ordering::SeqCst) != epoch {
+                            shared.gapless_loading.store(false, Ordering::SeqCst);
+                            continue;
+                        }
                         production_finished = true;
                         shared.decode_eof.store(true, Ordering::SeqCst);
                         let _ = evt_tx.send(DecodeEvent::Failed {
@@ -944,7 +989,9 @@ fn decode_thread(
                             }
                         }
                         production_finished = true;
-                        shared.decode_eof.store(true, Ordering::SeqCst);
+                        if shared.epoch.load(Ordering::SeqCst) == seen_epoch {
+                            shared.decode_eof.store(true, Ordering::SeqCst);
+                        }
                         // A flush failure already skipped this track via the
                         // Failed handler; Ended would skip a second track.
                         if !flush_failed {
@@ -1024,7 +1071,9 @@ fn decode_thread(
                             }
                         }
                         production_finished = true;
-                        shared.decode_eof.store(true, Ordering::SeqCst);
+                        if shared.epoch.load(Ordering::SeqCst) == seen_epoch {
+                            shared.decode_eof.store(true, Ordering::SeqCst);
+                        }
                         // A flush failure already skipped this track via the
                         // Failed handler; Ended would skip a second track.
                         if !flush_failed {
@@ -1163,6 +1212,55 @@ struct DspState {
     cf_state: Option<Crossfeed>,
     eq_seen_gen: u64,
     eq_seen_rate: u32,
+    eq_seen_channels: usize,
+}
+
+/// Apply the current DSP chain (EQ, crossfeed, volume, ReplayGain, limiter,
+/// dither) to a short fade-out tail so pausing or seeking at attenuated
+/// volume / ReplayGain never bursts raw 0 dB audio.
+fn apply_dsp_to_tail(tail: &mut [i32], channels: usize, target_bits: u16, dsp: &mut DspState) {
+    let filters_active = dsp.eq_state.is_some() || dsp.cf_state.is_some();
+    let bypass = dsp.vol_db_current == 0.0 && dsp.rg_current == 1.0 && !filters_active;
+    if bypass || tail.is_empty() {
+        return;
+    }
+    let gain = db_to_gain(dsp.vol_db_current) * dsp.rg_current;
+    if filters_active {
+        dsp.scratch_f64.clear();
+        dsp.scratch_f64.reserve(tail.len());
+        for &s in tail.iter() {
+            dsp.scratch_f64.push(s as f64 / 2147483648.0);
+        }
+        if let Some(eq) = dsp.eq_state.as_mut() {
+            eq.process(&mut dsp.scratch_f64, channels);
+        }
+        if let Some(cf) = dsp.cf_state.as_mut() {
+            cf.process_stereo(&mut dsp.scratch_f64);
+        }
+        quantize_f64(
+            &dsp.scratch_f64,
+            channels,
+            gain,
+            gain,
+            target_bits,
+            &mut dsp.rng_state,
+            &mut dsp.scratch_dsp,
+        );
+    } else {
+        apply_gain_dither(
+            tail,
+            channels,
+            gain,
+            gain,
+            target_bits,
+            &mut dsp.rng_state,
+            &mut dsp.scratch_f64,
+            &mut dsp.scratch_dsp,
+        );
+    }
+    if dsp.scratch_dsp.len() == tail.len() {
+        tail.copy_from_slice(&dsp.scratch_dsp);
+    }
 }
 
 struct TimelineState {
@@ -1222,6 +1320,10 @@ struct OutputSink {
     buffer: Vec<i32>,
     fade_frames: u64,
     fade_in: FadeIn,
+    /// Latched when `open_fresh` (or a just-reopened write or format-mismatch
+    /// check) fails, preventing `output_thread` from spin-reopening until the
+    /// next epoch/play/pending transition.
+    reopen_failed: bool,
 }
 
 impl OutputSink {
@@ -1277,8 +1379,14 @@ impl OutputSink {
             let whole = self.buffer.len() / self.channels * self.channels;
             if whole > 0 {
                 if let Err(e) = old.write_interleaved_i32(&self.buffer[..whole]) {
-                    self.handle_write_error(e, shared);
-                    return false;
+                    if self.factory.is_some() {
+                        // Drop the failing old output and proceed to open the
+                        // new track's output instead of stalling silently.
+                        self.release_current(shared);
+                    } else {
+                        self.handle_write_error(e, shared);
+                        return false;
+                    }
                 }
             }
         }
@@ -1342,6 +1450,7 @@ impl OutputSink {
                         *slot = Some(backend);
                     }
                     self.current = Some(new_out);
+                    self.reopen_failed = false;
                     true
                 }
                 Err(e) => {
@@ -1352,6 +1461,7 @@ impl OutputSink {
                         *slot = None;
                     }
                     shared.set_error(e.to_string());
+                    self.reopen_failed = true;
                     false
                 }
             },
@@ -1509,6 +1619,7 @@ impl OutputSink {
                                         // A just-opened output that cannot
                                         // write is unrecoverable this chunk.
                                         shared.set_error(e2.to_string());
+                                        self.reopen_failed = true;
                                         Err(e2)
                                     }
                                 }
@@ -1585,6 +1696,7 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
             remaining: 0,
             total: fade_frames,
         },
+        reopen_failed: false,
     };
     // Epoch starts at 0 and only bumps from user commands; hardcoding the
     // initial value avoids missing the first bump if this thread is
@@ -1607,6 +1719,7 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
         cf_state: None,
         eq_seen_gen: u64::MAX,
         eq_seen_rate: 0,
+        eq_seen_channels: 0,
     };
     if let Some(o) = &sink.current {
         if let Ok(mut slot) = shared.opened_format.lock() {
@@ -1646,6 +1759,12 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                     sink.channels,
                 );
                 if !tail.is_empty() {
+                    let target_bits = sink
+                        .current
+                        .as_ref()
+                        .map(|o| o.bits_per_sample())
+                        .unwrap_or(16);
+                    apply_dsp_to_tail(&mut tail, sink.channels, target_bits, &mut dsp);
                     apply_fade_out(&mut tail, sink.channels);
                     let write_err = sink
                         .current
@@ -1663,6 +1782,13 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
             shared.clear_pending_info();
             shared.clear_pending_transition();
             shared.format_drain.store(false, Ordering::SeqCst);
+            // Wait for any in-flight guarded `producer.push` that passed its
+            // epoch check before the bump so draining leaves zero stale samples.
+            while shared.producer_in_push.load(Ordering::SeqCst)
+                && !shared.shutdown.load(Ordering::SeqCst)
+            {
+                std::thread::yield_now();
+            }
             while consumer.pop().is_ok() {}
             tl.epoch_out_frames = 0;
             tl.track_boundary_out_frame = 0;
@@ -1670,43 +1796,32 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
             shared
                 .position_frames
                 .store(tl.track_seek_base, Ordering::SeqCst);
-            shared.output_ready.store(true, Ordering::SeqCst);
+            shared
+                .output_ready
+                .store(sink.current.is_some(), Ordering::SeqCst);
             shared.acked_epoch.store(epoch, Ordering::SeqCst);
             last_epoch = epoch;
             released_out_rate = 0;
             released_channels = 0;
+            sink.reopen_failed = false;
             sink.fade_in.remaining = sink.fade_frames;
             continue;
         }
         let play_gen = shared.play_generation.load(Ordering::SeqCst);
         if play_gen != last_play_gen {
             last_play_gen = play_gen;
+            sink.reopen_failed = false;
             if let Some(f) = sink.factory.as_mut() {
                 f.reset_yield();
             }
         }
-        // Stream-format change (new epoch-loaded track): reopen the output
-        // only if rate/channels/bits actually differ. Deferred while paused
-        // so held audio is not flushed early.
+        // Stream-format change (new epoch-loaded track) or transparent reopen
+        // after a recoverable write error / release. Deferred while paused so
+        // held audio is not flushed early.
         if !shared.paused.load(Ordering::SeqCst) {
-            if released_while_paused {
-                released_while_paused = false;
-                if sink.current.is_none() && !shared.has_pending_info() {
-                    if let Some(info) = shared.current_info_for_epoch(epoch) {
-                        if sink.open_fresh(info, &shared) && released_out_rate > 0 {
-                            let new_rate =
-                                sink.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
-                            if new_rate != released_out_rate || sink.channels != released_channels {
-                                sink.handle_write_error(
-                                    "reopened output format changed while paused".into(),
-                                    &shared,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
             if let Some(info) = shared.take_pending_info() {
+                released_while_paused = false;
+                sink.reopen_failed = false;
                 tl.track_source_rate = info.sample_rate;
                 let need_reopen = match &sink.current {
                     None => true,
@@ -1726,6 +1841,34 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                     }
                 }
                 shared.output_ready.store(true, Ordering::SeqCst);
+            } else if sink.current.is_none() && sink.factory.is_some() && !sink.reopen_failed {
+                let st = PlayerState::from_u8(shared.state.load(Ordering::SeqCst));
+                if !matches!(st, PlayerState::Stopped | PlayerState::Ended) {
+                    if let Some(info) = shared.current_info_for_epoch(epoch) {
+                        let check_paused_fmt = released_while_paused && released_out_rate > 0;
+                        released_while_paused = false;
+                        if sink.open_fresh(info, &shared) {
+                            if check_paused_fmt {
+                                let new_rate =
+                                    sink.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
+                                if new_rate != released_out_rate
+                                    || sink.channels != released_channels
+                                {
+                                    shared.set_error(
+                                        "reopened output format changed while paused".into(),
+                                    );
+                                    sink.release_current(&shared);
+                                    sink.reopen_failed = true;
+                                }
+                            }
+                            if !sink.reopen_failed {
+                                released_out_rate = 0;
+                                released_channels = 0;
+                                shared.output_ready.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
             }
         }
         if sink.current.is_none() {
@@ -1736,11 +1879,14 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        // Rebuild EQ/crossfeed states when config or rate changed.
+        // Rebuild EQ/crossfeed states when config, rate, or channel count changed.
         {
             let gen = shared.eq_generation.load(Ordering::SeqCst);
             let rate = sink.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
-            if gen != dsp.eq_seen_gen || rate != dsp.eq_seen_rate {
+            if gen != dsp.eq_seen_gen
+                || rate != dsp.eq_seen_rate
+                || sink.channels != dsp.eq_seen_channels
+            {
                 let (bands, cf_cfg) = shared
                     .eq_config
                     .lock()
@@ -1759,6 +1905,7 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                 };
                 dsp.eq_seen_gen = gen;
                 dsp.eq_seen_rate = rate;
+                dsp.eq_seen_channels = sink.channels;
             }
         }
         if sink.current.as_ref().is_some_and(|o| o.is_released()) {
@@ -1789,6 +1936,12 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                         sink.channels,
                     );
                     if !tail.is_empty() {
+                        let target_bits = sink
+                            .current
+                            .as_ref()
+                            .map(|o| o.bits_per_sample())
+                            .unwrap_or(16);
+                        apply_dsp_to_tail(&mut tail, sink.channels, target_bits, &mut dsp);
                         apply_fade_out(&mut tail, sink.channels);
                         let write_err = sink
                             .current
@@ -1796,6 +1949,20 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                             .and_then(|out| out.write_interleaved_i32(&tail).err());
                         if let Some(e) = write_err {
                             sink.handle_write_error(e, &shared);
+                            if sink.current.is_none() && sink.factory.is_some() {
+                                released_while_paused = true;
+                                released_out_rate = 0;
+                                released_channels = 0;
+                            }
+                        } else {
+                            let tail_frames = (tail.len() / sink.channels.max(1)) as u64;
+                            tl.epoch_out_frames += tail_frames;
+                            let out_rate = sink
+                                .current
+                                .as_ref()
+                                .map(|o| o.sample_rate())
+                                .unwrap_or(0);
+                            process_boundaries(&shared, &mut tl, out_rate);
                         }
                     }
                     let n = consumed.min(sink.buffer.len());
@@ -1837,10 +2004,11 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                                 let new_rate =
                                     sink.current.as_ref().map(|o| o.sample_rate()).unwrap_or(0);
                                 if new_rate != old_rate || sink.channels != old_channels {
-                                    sink.handle_write_error(
+                                    shared.set_error(
                                         "reopened output format changed after release".into(),
-                                        &shared,
                                     );
+                                    sink.release_current(&shared);
+                                    sink.reopen_failed = true;
                                 }
                             }
                         }
@@ -1859,25 +2027,33 @@ fn output_thread(source: OutputSource, mut consumer: Consumer<i32>, shared: Arc<
                 {
                     sink.buffer.clear();
                     if let Some(tr) = shared.take_pending_transition() {
+                        sink.reopen_failed = false;
                         if sink.reopen(tr.info, &shared) {
                             tl.epoch_out_frames = 0;
                             tl.track_boundary_out_frame = 0;
                             tl.track_seek_base = tr.track_start.unwrap_or(0);
                             tl.track_source_rate = tr.info.sample_rate;
-                            shared
-                                .position_frames
-                                .store(tl.track_seek_base, Ordering::SeqCst);
-                            shared
-                                .current_index
-                                .store(tr.index as u64, Ordering::SeqCst);
-                            shared.set_current_info(shared.epoch.load(Ordering::SeqCst), tr.info);
-                            shared
-                                .rg_target_gain_bits
-                                .store(tr.rg_gain.to_bits(), Ordering::SeqCst);
+                            if shared.epoch.load(Ordering::SeqCst) == last_epoch {
+                                shared
+                                    .position_frames
+                                    .store(tl.track_seek_base, Ordering::SeqCst);
+                                shared
+                                    .current_index
+                                    .store(tr.index as u64, Ordering::SeqCst);
+                                shared.set_current_info(last_epoch, tr.info);
+                                shared
+                                    .rg_target_gain_bits
+                                    .store(tr.rg_gain.to_bits(), Ordering::SeqCst);
+                            }
+                            // Clear decode_eof BEFORE format_drain so the next
+                            // iteration cannot mistake the freshly reopened
+                            // Track 2 for EOF while decode_thread wakes up.
+                            shared.decode_eof.store(false, Ordering::SeqCst);
                         }
                     }
                     shared.format_drain.store(false, Ordering::SeqCst);
                 } else if shared.decode_eof.load(Ordering::SeqCst)
+                    && consumer.is_empty()
                     && sink.buffer.len() < sink.channels
                     && !shared.gapless_loading.load(Ordering::SeqCst)
                     && !shared.format_drain.load(Ordering::SeqCst)
@@ -2005,7 +2181,26 @@ fn compute_advance(
     if shared.repeat_mode.load(Ordering::SeqCst) == RepeatMode::All.to_u8() {
         if shared.shuffle.load(Ordering::SeqCst) {
             let len = order.len();
-            *order = shuffled_indices(len, 0, rng);
+            // Pick a fresh random start on wrap instead of always pinning index 0.
+            let next_start = if len > 1 {
+                if *rng == 0 {
+                    *rng = 0x9E37_79B9_7F4A_7C15;
+                }
+                let mut s = *rng;
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                *rng = s;
+                let last = order.last().copied();
+                let mut pick = (s.wrapping_mul(0x2545F4914F6CDD1D) % len as u64) as usize;
+                if Some(pick) == last {
+                    pick = (pick + 1) % len;
+                }
+                pick
+            } else {
+                0
+            };
+            *order = shuffled_indices(len, next_start, rng);
         }
         *order_pos = 0;
         return Some(order[0]);
@@ -2051,6 +2246,7 @@ fn controller_thread(
     let mut order_pos: usize = 0;
     let mut up_next: VecDeque<usize> = VecDeque::new();
     let mut in_up_next = false;
+    let mut consecutive_failures: usize = 0;
     let mut rng_state: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -2070,7 +2266,9 @@ fn controller_thread(
                 }
                 DecodeEvent::Failed { msg, epoch } => {
                     if epoch == current_epoch {
-                        let target = if state != PlayerState::Stopped && !queue.is_empty() {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        let cap_hit = consecutive_failures >= queue.len().max(1);
+                        let target = if !cap_hit && state != PlayerState::Stopped && !queue.is_empty() {
                             compute_advance(
                                 &shared,
                                 &mut order,
@@ -2086,8 +2284,10 @@ fn controller_thread(
                             eprintln!("player: {msg} (skipping failed track {})", current_idx + 1);
                             current_idx = idx;
                             if state == PlayerState::Playing && track_active {
-                                shared.playback_finished.store(false, Ordering::SeqCst);
+                                // Set gapless_loading BEFORE clearing playback_finished
+                                // so output_thread cannot re-trip EOF in between.
                                 shared.gapless_loading.store(true, Ordering::SeqCst);
+                                shared.playback_finished.store(false, Ordering::SeqCst);
                                 let _ = dec_tx.send(DecodeCommand::LoadGapless {
                                     path: queue[current_idx].path.clone(),
                                     index: current_idx,
@@ -2120,12 +2320,14 @@ fn controller_thread(
                             shared.paused.store(false, Ordering::SeqCst);
                             let _ = dec_tx.send(DecodeCommand::SetPaused(false));
                             track_active = false;
+                            consecutive_failures = 0;
                             state = PlayerState::Stopped;
                         }
                     }
                 }
                 DecodeEvent::Loaded { info, epoch } => {
                     if epoch == current_epoch {
+                        consecutive_failures = 0;
                         track_active = true;
                         shared.set_current_info(epoch, info);
                         let rg = shared.compute_rg(info);
@@ -2137,24 +2339,18 @@ fn controller_thread(
                 }
                 DecodeEvent::Ended { epoch } => {
                     if epoch == current_epoch && !queue.is_empty() {
+                        consecutive_failures = 0;
                         if shared.repeat_mode.load(Ordering::SeqCst) == RepeatMode::One.to_u8() {
-                            // Restart this track in place: epoch bump + seek
-                            // to its start (output flush handshake cleans the
-                            // ring; same output, no reopen).
-                            let start = queue[current_idx].start.unwrap_or(0);
+                            // Loop the current track gaplessly via LoadGapless so
+                            // the tail buffered in the ring is never truncated.
+                            shared.gapless_loading.store(true, Ordering::SeqCst);
                             shared.playback_finished.store(false, Ordering::SeqCst);
-                            shared.decode_eof.store(false, Ordering::SeqCst);
-                            shared.gapless_loading.store(false, Ordering::SeqCst);
-                            shared.seek_target.store(start, Ordering::SeqCst);
-                            current_epoch = shared.bump_epoch();
-                            if let Ok(mut slot) = shared.current_info.lock() {
-                                if let Some((_, info)) = *slot {
-                                    *slot = Some((current_epoch, info));
-                                }
-                            }
-                            let _ = dec_tx.send(DecodeCommand::Seek {
-                                frames: start,
+                            let _ = dec_tx.send(DecodeCommand::LoadGapless {
+                                path: queue[current_idx].path.clone(),
+                                index: current_idx,
                                 epoch: current_epoch,
+                                start: queue[current_idx].start,
+                                end: queue[current_idx].end,
                             });
                         } else if let Some(idx) = compute_advance(
                             &shared,
@@ -2165,8 +2361,8 @@ fn controller_thread(
                             &mut rng_state,
                         ) {
                             current_idx = idx;
-                            shared.playback_finished.store(false, Ordering::SeqCst);
                             shared.gapless_loading.store(true, Ordering::SeqCst);
+                            shared.playback_finished.store(false, Ordering::SeqCst);
                             let _ = dec_tx.send(DecodeCommand::LoadGapless {
                                 path: queue[current_idx].path.clone(),
                                 index: current_idx,
@@ -2187,6 +2383,7 @@ fn controller_thread(
                 match msg {
                     Ok(PlayerCommand::Play(path)) => {
                         shared.clear_last_error();
+                        consecutive_failures = 0;
                         queue.clear();
                         queue.push(QueueItem::from(path));
                         current_idx = 0;
@@ -2206,6 +2403,7 @@ fn controller_thread(
                     Ok(PlayerCommand::PlayQueue(paths)) => {
                         if !paths.is_empty() {
                             shared.clear_last_error();
+                            consecutive_failures = 0;
                             queue = paths;
                             current_idx = 0;
                             (order, order_pos) = build_order(
@@ -2228,6 +2426,7 @@ fn controller_thread(
                         // MPRIS/UI. Play/Restart starts it via start_track.
                         if index < paths.len() {
                             shared.clear_last_error();
+                            consecutive_failures = 0;
                             queue = paths;
                             current_idx = index;
                             (order, order_pos) = build_order(
@@ -2288,6 +2487,7 @@ fn controller_thread(
                     Ok(PlayerCommand::PlayQueueAt(paths, index)) => {
                         if index < paths.len() {
                             shared.clear_last_error();
+                            consecutive_failures = 0;
                             queue = paths;
                             current_idx = index;
                             (order, order_pos) = build_order(
@@ -2307,6 +2507,7 @@ fn controller_thread(
                     Ok(PlayerCommand::Restart) => {
                         if !queue.is_empty() {
                             shared.clear_last_error();
+                            consecutive_failures = 0;
                             track_active = false;
                             current_epoch = start_track(
                                 &shared,
@@ -2319,6 +2520,7 @@ fn controller_thread(
                     }
                     Ok(PlayerCommand::Next) => {
                         if !queue.is_empty() {
+                            consecutive_failures = 0;
                             if let Some(idx) = compute_advance(
                                 &shared,
                                 &mut order,
@@ -2343,6 +2545,7 @@ fn controller_thread(
                     Ok(PlayerCommand::Prev) => {
                         if !queue.is_empty() {
                             shared.clear_last_error();
+                            consecutive_failures = 0;
                             let target = compute_prev(
                                 &shared,
                                 &mut order,
@@ -2378,29 +2581,56 @@ fn controller_thread(
                     }
                     Ok(PlayerCommand::Seek(frames)) => {
                         if state != PlayerState::Stopped {
-                            shared.playback_finished.store(false, Ordering::SeqCst);
-                            shared.decode_eof.store(false, Ordering::SeqCst);
-                            shared.gapless_loading.store(false, Ordering::SeqCst);
-                            shared.seek_target.store(frames, Ordering::SeqCst);
-                            current_epoch = shared.bump_epoch();
-                            // Same track, new epoch: re-tag its info so
-                            // epoch-gated reopen paths keep working.
-                            if let Ok(mut slot) = shared.current_info.lock() {
-                                if let Some((_, info)) = *slot {
-                                    *slot = Some((current_epoch, info));
+                            consecutive_failures = 0;
+                            let audible = shared.current_index.load(Ordering::SeqCst) as usize;
+                            if audible < queue.len() && audible != current_idx {
+                                // A gapless preload already moved `current_idx`
+                                // ahead while the previous track is still audible.
+                                // Reload the audible track at the requested target
+                                // so index, metadata, RG, and audio stay aligned.
+                                current_idx = audible;
+                                let stay_paused = shared.paused.load(Ordering::SeqCst);
+                                let mut item = queue[audible].clone();
+                                item.start = Some(frames);
+                                track_active = false;
+                                current_epoch = start_track_inner(
+                                    &shared,
+                                    &dec_tx,
+                                    item,
+                                    audible,
+                                    stay_paused,
+                                );
+                                state = if stay_paused {
+                                    PlayerState::Paused
+                                } else {
+                                    PlayerState::Seeking
+                                };
+                            } else {
+                                shared.playback_finished.store(false, Ordering::SeqCst);
+                                shared.decode_eof.store(false, Ordering::SeqCst);
+                                shared.gapless_loading.store(false, Ordering::SeqCst);
+                                shared.seek_target.store(frames, Ordering::SeqCst);
+                                current_epoch = shared.bump_epoch();
+                                // Same track, new epoch: re-tag its info so
+                                // epoch-gated reopen paths keep working.
+                                if let Ok(mut slot) = shared.current_info.lock() {
+                                    if let Some((_, info)) = *slot {
+                                        *slot = Some((current_epoch, info));
+                                    }
                                 }
-                            }
-                            let _ = dec_tx.send(DecodeCommand::Seek {
-                                frames,
-                                epoch: current_epoch,
-                            });
-                            if !shared.paused.load(Ordering::SeqCst) {
-                                state = PlayerState::Seeking;
+                                let _ = dec_tx.send(DecodeCommand::Seek {
+                                    frames,
+                                    epoch: current_epoch,
+                                });
+                                if !shared.paused.load(Ordering::SeqCst) {
+                                    state = PlayerState::Seeking;
+                                }
                             }
                         }
                     }
                     Ok(PlayerCommand::Stop) => {
                         shared.clear_last_error();
+                        consecutive_failures = 0;
                         track_active = false;
                         shared.playback_finished.store(false, Ordering::SeqCst);
                         shared.decode_eof.store(false, Ordering::SeqCst);
@@ -2417,9 +2647,16 @@ fn controller_thread(
                         state = PlayerState::Stopped;
                     }
                     Ok(PlayerCommand::SetVolumeDb(db)) => {
-                        shared
-                            .volume_target_db_bits
-                            .store(db.to_bits(), Ordering::SeqCst);
+                        if db.is_finite() || db == f64::NEG_INFINITY {
+                            let clamped = if db == f64::NEG_INFINITY {
+                                db
+                            } else {
+                                db.min(24.0)
+                            };
+                            shared
+                                .volume_target_db_bits
+                                .store(clamped.to_bits(), Ordering::SeqCst);
+                        }
                     }
                     Ok(PlayerCommand::SetRepeat(mode)) => {
                         shared.repeat_mode.store(mode.to_u8(), Ordering::SeqCst);
@@ -2504,8 +2741,8 @@ fn controller_thread(
                     handle_decode_event!(evt);
                 }
             }
-            // 20 ms tick for finished/error checks below.
-            default => std::thread::sleep(Duration::from_millis(20)),
+            // 20 ms tick for finished/error checks below (wakes immediately on event).
+            default(Duration::from_millis(20)) => {}
         }
 
         // Drain any decode events queued behind the one that woke us
@@ -2603,9 +2840,16 @@ impl Player {
             config.replaygain_mode,
             config.replaygain_preamp_db,
         ));
+        let init_vol = if config.volume_db.is_finite() {
+            config.volume_db.min(24.0)
+        } else if config.volume_db == f64::NEG_INFINITY {
+            config.volume_db
+        } else {
+            0.0
+        };
         shared
             .volume_target_db_bits
-            .store(config.volume_db.to_bits(), Ordering::SeqCst);
+            .store(init_vol.to_bits(), Ordering::SeqCst);
         if let Ok(mut slot) = shared.eq_config.lock() {
             *slot = (config.eq_bands.clone(), config.crossfeed);
         }
@@ -4654,5 +4898,229 @@ mod tests {
         assert!(player.last_error().is_some());
         player.shutdown();
         std::fs::remove_file(&corrupt).ok();
+    }
+
+    #[test]
+    fn reopen_recovers_when_old_output_flush_fails() {
+        // Unit test for OutputSink::reopen: when flushing buffered tail frames
+        // to the old factory-backed output fails, reopen must drop the old
+        // output and open the new track's output instead of returning false
+        // with the error suppressed.
+        struct AlwaysFailOutput;
+        impl Output for AlwaysFailOutput {
+            fn write_interleaved_i32(&mut self, _samples: &[i32]) -> Result<()> {
+                Err("simulated old-output tail flush failure".into())
+            }
+            fn frames_written(&self) -> u64 {
+                0
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn bits_per_sample(&self) -> u16 {
+                16
+            }
+        }
+        struct OpenNewFactory {
+            opens: Arc<AtomicU64>,
+        }
+        impl OutputFactory for OpenNewFactory {
+            fn open(&mut self, info: StreamInfo) -> Result<Box<dyn Output>> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(RecordingOutput {
+                    recorded: Arc::new(Mutex::new(Vec::new())),
+                    written_frames: Arc::new(AtomicU64::new(0)),
+                    channels: info.channels,
+                    sample_rate: info.sample_rate,
+                    bits_per_sample: info.bits_per_sample,
+                }))
+            }
+        }
+
+        let shared = Shared::new(false, 5, ReplayGainMode::Off, 0.0);
+        let opens = Arc::new(AtomicU64::new(0));
+        let mut sink = OutputSink {
+            current: Some(Box::new(AlwaysFailOutput)),
+            factory: Some(Box::new(OpenNewFactory {
+                opens: Arc::clone(&opens),
+            })),
+            channels: 2,
+            chunk_samples: CHUNK_FRAMES * 2,
+            buffer: vec![1, 2, 3, 4],
+            fade_frames: 0,
+            fade_in: FadeIn {
+                remaining: 0,
+                total: 0,
+            },
+            reopen_failed: false,
+        };
+        let next_info = StreamInfo {
+            sample_rate: 44_100,
+            channels: 1,
+            bits_per_sample: 24,
+            replaygain_track_db: None,
+            replaygain_album_db: None,
+            replaygain_peak: None,
+        };
+        assert!(sink.reopen(next_info, &shared));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(shared.take_error().is_none());
+        let cur = sink.current.as_ref().expect("new output opened");
+        assert_eq!(cur.sample_rate(), 44_100);
+        assert_eq!(cur.channels(), 1);
+        assert!(sink.buffer.is_empty());
+        assert!(!sink.reopen_failed);
+    }
+
+    #[test]
+    fn seek_recovers_after_fade_out_write_error() {
+        // When Seek triggers an epoch-flush fade-out write that fails,
+        // output_thread must reopen using current_info_for_epoch instead of
+        // stalling silently with sink.current == None.
+        let t1 = write_temp_wav(48_000, "seek_fade_err");
+        struct FailFadeWriteFactory {
+            opens: Arc<AtomicU64>,
+            fail_next: Arc<AtomicBool>,
+            recorded: Arc<Mutex<Vec<i32>>>,
+            written_frames: Arc<AtomicU64>,
+        }
+        struct ConditionalFailOutput {
+            fail_next: Arc<AtomicBool>,
+            recorded: Arc<Mutex<Vec<i32>>>,
+            written_frames: Arc<AtomicU64>,
+            channels: u16,
+            sample_rate: u32,
+            bits_per_sample: u16,
+        }
+        impl Output for ConditionalFailOutput {
+            fn write_interleaved_i32(&mut self, samples: &[i32]) -> Result<()> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err("simulated fade-out write failure".into());
+                }
+                self.recorded.lock().unwrap().extend_from_slice(samples);
+                self.written_frames
+                    .fetch_add((samples.len() / self.channels as usize) as u64, Ordering::SeqCst);
+                Ok(())
+            }
+            fn frames_written(&self) -> u64 {
+                self.written_frames.load(Ordering::SeqCst)
+            }
+            fn channels(&self) -> u16 {
+                self.channels
+            }
+            fn sample_rate(&self) -> u32 {
+                self.sample_rate
+            }
+            fn bits_per_sample(&self) -> u16 {
+                self.bits_per_sample
+            }
+        }
+        impl OutputFactory for FailFadeWriteFactory {
+            fn open(&mut self, info: StreamInfo) -> Result<Box<dyn Output>> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(ConditionalFailOutput {
+                    fail_next: Arc::clone(&self.fail_next),
+                    recorded: Arc::clone(&self.recorded),
+                    written_frames: Arc::clone(&self.written_frames),
+                    channels: info.channels,
+                    sample_rate: info.sample_rate,
+                    bits_per_sample: info.bits_per_sample,
+                }))
+            }
+        }
+
+        let opens = Arc::new(AtomicU64::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let written_frames = Arc::new(AtomicU64::new(0));
+        let player = Player::with_factory(
+            Box::new(FailFadeWriteFactory {
+                opens: Arc::clone(&opens),
+                fail_next: Arc::clone(&fail_next),
+                recorded: Arc::clone(&recorded),
+                written_frames: Arc::clone(&written_frames),
+            }),
+            PlayerConfig {
+                fades_enabled: true,
+                fade_ms: 5,
+                ..Default::default()
+            },
+        );
+        player.play_queue(vec![t1.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while recorded.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fail_next.store(true, Ordering::SeqCst);
+        player.seek(24_000);
+        assert!(
+            player.wait_for_state(PlayerState::Ended, Duration::from_secs(10)),
+            "must reopen after Seek fade-out error (state={:?}, err={:?}, opens={})",
+            player.state(),
+            player.last_error(),
+            opens.load(Ordering::SeqCst)
+        );
+        assert!(player.last_error().is_none());
+        assert!(opens.load(Ordering::SeqCst) >= 2);
+        player.shutdown();
+        std::fs::remove_file(&t1).ok();
+    }
+
+    #[test]
+    fn push_to_ring_clears_guard_and_aborts_on_epoch_bump() {
+        let shared = Shared::new(false, 5, ReplayGainMode::Off, 0.0);
+        let (mut prod, mut cons) = rtrb::RingBuffer::new(4);
+        assert!(push_to_ring(&mut prod, &[1, 2], &shared, 0));
+        assert!(!shared.producer_in_push.load(Ordering::SeqCst));
+        assert_eq!(cons.pop().unwrap(), 1);
+        assert_eq!(cons.pop().unwrap(), 2);
+
+        shared.bump_epoch();
+        assert!(!push_to_ring(&mut prod, &[3, 4], &shared, 0));
+        assert!(!shared.producer_in_push.load(Ordering::SeqCst));
+        assert!(cons.pop().is_err());
+    }
+
+    #[test]
+    fn repeat_all_stops_when_all_tracks_fail() {
+        let bad0 = PathBuf::from("/nonexistent/muktosur-repeat-all-fail-0.wav");
+        let bad1 = PathBuf::from("/nonexistent/muktosur-repeat-all-fail-1.wav");
+        let player = test_player(Box::new(NullOutput::new(2)));
+        player.set_repeat(RepeatMode::All);
+        player.play_queue(vec![bad0, bad1]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (player.last_error().is_none() || player.state() != PlayerState::Stopped)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(player.state(), PlayerState::Stopped);
+        assert!(player.last_error().is_some());
+        player.shutdown();
+    }
+
+    #[test]
+    fn apply_dsp_to_tail_attenuates_fade_tail() {
+        let mut dsp = DspState {
+            vol_db_current: -20.0,
+            rg_current: 1.0,
+            rng_state: 1,
+            scratch_f64: Vec::new(),
+            scratch_dsp: Vec::new(),
+            eq_state: None,
+            cf_state: None,
+            eq_seen_gen: 0,
+            eq_seen_rate: 48_000,
+            eq_seen_channels: 2,
+        };
+        let mut tail = vec![1_000_000_000i32; 64];
+        apply_dsp_to_tail(&mut tail, 2, 32, &mut dsp);
+        let max_abs = tail.iter().map(|v| (*v as i64).abs()).max().unwrap_or(0);
+        // -20 dB = 0.1× -> ~100M (not raw 1B full-scale).
+        assert!(max_abs < 150_000_000, "expected attenuated tail, got {max_abs}");
+        assert!(max_abs > 50_000_000, "expected non-silent tail, got {max_abs}");
     }
 }

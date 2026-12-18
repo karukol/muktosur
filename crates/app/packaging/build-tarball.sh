@@ -1,32 +1,34 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Build the universal tarball bundle: muktosur-<version>-x86_64.tar.xz
 #
 # The binary is built inside an Ubuntu 22.04 (glibc 2.35) container so it
-# runs on every current distro, with all non-libc shared libraries bundled
-# next to it. Flat library (no GTK 4.14 APIs, no TreeListModel) to match
-# the oldest supported platform. The native PipeWire backend is left out:
-# the bundled PulseAudio library reaches PipeWire systems through
+# runs on every current distro, with all non-libc/non-glib shared libraries
+# bundled next to it. Flat library (no GTK 4.14 APIs, no TreeListModel) to
+# match the oldest supported platform. The native PipeWire backend is left
+# out: the bundled PulseAudio library reaches PipeWire systems through
 # pipewire-pulse, and our libspa bindings need newer headers than jammy's.
 #
-# Requires: podman (or docker), network for apt/rustup on first run.
+# Requires: podman, network for apt/rustup on first run.
 # Output: target/dist/muktosur-<version>-x86_64.tar.xz
-set -eu
+set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
 ROOT="$PWD"
 VERSION="$(grep -m1 '^version' Cargo.toml | sed 's/.*= *"//; s/".*//')"
 OUT="$ROOT/target/dist"
 STAGE="$OUT/muktosur-$VERSION-x86_64"
-mkdir -p "$OUT/stage-out"
+mkdir -p "$OUT"
+STAGE_OUT="$(mktemp -d "$OUT/stage-out.XXXXXX")"
+trap 'rm -rf "$STAGE_OUT"' EXIT
 
 echo "== building in ubuntu:22.04 container (glibc 2.35 floor)"
 podman run --rm \
     -v "$ROOT:/src:ro" \
-    -v "$OUT/stage-out:/out" \
+    -v "$STAGE_OUT:/out" \
     -w /src \
     ubuntu:22.04 \
-    sh -c '
-        set -eu
+    bash -c '
+        set -euo pipefail
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends \
@@ -38,7 +40,7 @@ podman run --rm \
         fi
         export PATH="$HOME/.cargo/bin:$PATH"
         export CARGO_TARGET_DIR=/tmp/muktosur-target
-        cargo build --release -p muktosur-app \
+        cargo build --locked --release -p muktosur-app \
             --no-default-features --features gui
         cp "$CARGO_TARGET_DIR/release/muktosur" /out/muktosur
         # Collect libraries HERE, where the ldd paths are valid; copying
@@ -46,20 +48,30 @@ podman run --rm \
         mkdir -p /out/libs
         ldd "$CARGO_TARGET_DIR/release/muktosur" \
             | awk "/=> \// {print \$3}" \
-            | while read -r lib; do cp -L "$lib" /out/libs/ || true; done
-        # gdk-pixbuf loaders are dlopen modules ldd cannot see.
+            | while IFS= read -r lib; do cp -L "$lib" /out/libs/; done
+        # gdk-pixbuf loaders are dlopen modules ldd cannot see; generate
+        # loaders.cache inside the container so its ABI matches the loaders,
+        # and collect loader shared-library dependencies too.
         mkdir -p /out/pixbuf-loaders
         cp /usr/lib/*/gdk-pixbuf-2.0/*/loaders/*.so /out/pixbuf-loaders/ \
             2>/dev/null || true
-        mkdir -p /out/gio-modules
-        cp /usr/lib/*/gio/modules/*.so /out/gio-modules/ 2>/dev/null || true
+        for loader in /out/pixbuf-loaders/*.so; do
+            [ -e "$loader" ] || continue
+            ldd "$loader" \
+                | awk "/=> \// {print \$3}" \
+                | while IFS= read -r lib; do cp -L "$lib" /out/libs/ 2>/dev/null || true; done
+        done
+        QUERY_LOADERS="$(command -v gdk-pixbuf-query-loaders || find /usr/lib -name gdk-pixbuf-query-loaders -type f 2>/dev/null | head -n1 || true)"
+        if [ -n "$QUERY_LOADERS" ] && [ -n "$(ls -A /out/pixbuf-loaders 2>/dev/null)" ]; then
+            "$QUERY_LOADERS" /out/pixbuf-loaders/*.so > /out/loaders.cache || true
+        fi
     '
 
 echo "== assembling bundle in $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/bin" "$STAGE/lib" \
     "$STAGE/share/applications" "$STAGE/share/icons/hicolor/scalable/apps"
-cp "$OUT/stage-out/muktosur" "$STAGE/bin/muktosur"
+cp "$STAGE_OUT/muktosur" "$STAGE/bin/muktosur"
 chmod +x "$STAGE/bin/muktosur"
 
 # Bundle every collected library except the glibc core set, which must
@@ -67,7 +79,7 @@ chmod +x "$STAGE/bin/muktosur"
 # except the glib stack: any host with GTK 4.6+ ships glib >= 2.72, glib
 # is backward compatible, and host dlopen'd modules (IM, GIO) must match
 # the host glib rather than our bundled older one.
-for lib in "$OUT/stage-out/libs"/*.so*; do
+for lib in "$STAGE_OUT/libs"/*.so*; do
     [ -e "$lib" ] || continue
     case "$(basename "$lib")" in
         libc.so.*|ld-linux*.so*|libpthread.so.*|libdl.so.*|libm.so.*|\
@@ -78,21 +90,15 @@ for lib in "$OUT/stage-out/libs"/*.so*; do
     cp -L "$lib" "$STAGE/lib/"
 done
 
-# gdk-pixbuf loaders (PNG/JPEG cover art) are dlopen modules ldd cannot see.
-if [ -d "$OUT/stage-out/pixbuf-loaders" ] && [ -n "$(ls -A "$OUT/stage-out/pixbuf-loaders" 2>/dev/null)" ]; then
+# gdk-pixbuf loaders (PNG/JPEG cover art) with relocatable cache template.
+if [ -d "$STAGE_OUT/pixbuf-loaders" ] && [ -n "$(ls -A "$STAGE_OUT/pixbuf-loaders" 2>/dev/null)" ]; then
     mkdir -p "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders"
-    cp "$OUT/stage-out/pixbuf-loaders"/*.so "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders/"
-    if command -v gdk-pixbuf-query-loaders >/dev/null; then
-        gdk-pixbuf-query-loaders \
-            "$STAGE"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so \
-            > "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" 2>/dev/null || true
+    cp "$STAGE_OUT/pixbuf-loaders"/*.so "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders/"
+    if [ -f "$STAGE_OUT/loaders.cache" ]; then
+        sed 's|"/out/pixbuf-loaders/|"@BUNDLE_DIR@/lib/gdk-pixbuf-2.0/2.10.0/loaders/|g' \
+            "$STAGE_OUT/loaders.cache" \
+            > "$STAGE/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache.in"
     fi
-fi
-
-# GIO modules (dconf settings backend etc.), if the build has any.
-if [ -d "$OUT/stage-out/gio-modules" ] && [ -n "$(ls -A "$OUT/stage-out/gio-modules" 2>/dev/null)" ]; then
-    mkdir -p "$STAGE/lib/gio/modules"
-    cp "$OUT/stage-out/gio-modules"/*.so "$STAGE/lib/gio/modules/"
 fi
 
 # Desktop entry + app icon (same files the .deb ships).
@@ -108,19 +114,22 @@ done
 
 cat > "$STAGE/run.sh" <<'LAUNCHER'
 #!/bin/sh
-DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
 export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 if [ -d "$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
     export GDK_PIXBUF_MODULEDIR="$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders"
-    [ -f "$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" ] && \
-        export GDK_PIXBUF_MODULE_FILE="$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+    if [ -f "$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache.in" ]; then
+        CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/muktosur"
+        mkdir -p "$CACHE_DIR"
+        sed "s|@BUNDLE_DIR@|$DIR|g" \
+            "$DIR/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache.in" \
+            > "$CACHE_DIR/loaders.cache"
+        export GDK_PIXBUF_MODULE_FILE="$CACHE_DIR/loaders.cache"
+    fi
 fi
-export XDG_DATA_DIRS="$DIR/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
-# Prefer bundled GIO modules (host ones may expect a newer glib than the
-# bundled one); IM modules are unnecessary for a music player and host
-# ones can mismatch the bundled glib the same way.
-[ -d "$DIR/lib/gio/modules" ] && export GIO_MODULE_DIR="$DIR/lib/gio/modules"
-export GTK_IM_MODULE=""
+export XDG_DATA_DIRS="$DIR/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+# Host GIO and IM modules are used directly because GLib itself comes from the host.
 exec "$DIR/bin/muktosur" "$@"
 LAUNCHER
 chmod +x "$STAGE/run.sh"

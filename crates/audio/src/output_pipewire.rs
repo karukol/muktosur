@@ -156,7 +156,7 @@ impl PipeWireOutput {
                 cmd_tx: Some(cmd_tx),
                 handle: Some(handle),
                 channels,
-                sample_rate: info.sample_rate,
+                sample_rate: rate,
                 bits,
                 format,
                 stride,
@@ -208,6 +208,9 @@ impl Output for PipeWireOutput {
         let needed = samples.len() * self.format.bytes_per_sample();
         self.scratch.resize(needed, 0);
         let packed = pack_i32(samples, self.format, &mut self.scratch);
+        if packed == 0 || !packed.is_multiple_of(self.stride) {
+            return Err(boxed("PipeWire write must be a non-empty multiple of frame size"));
+        }
         debug_assert_eq!(packed, needed);
 
         let mut offset = 0usize;

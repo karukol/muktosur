@@ -21,7 +21,7 @@ flat by default, tuned for headphone/IEM listening.
   pre-skip trimming. Same-format tracks never reopen the device.
 - **Formats**: FLAC, WAV, MP3, Ogg Vorbis, Opus, M4A/AAC, ALAC,
   WavPack, AIFF (plus CUE sheets and M3U8 playlists).
-- **DSP** (all off by default): volume with TPDF dither, ReplayGain
+- **DSP** (volume/RG/EQ/crossfeed off by default; click-suppression fades on): volume with TPDF dither, ReplayGain
   (track/album + preamp, peak-clamped), parametric EQ with AutoEq
   profile import, Bauer crossfeed, click-suppression fades, and a
   high-quality FFT resampler used only when the device can't run at
@@ -47,16 +47,16 @@ ALSA device (shared through PipeWire/Pulse). For bit-perfect exclusive
 playback, open **Settings** and set the ALSA device to your DAC, e.g.
 `hw:CARD=DAC,DEV=0`, with *Exclusive mode* on.
 
-Shortcuts: `Space` play/pause · `Delete` remove track · `Ctrl+O` open files.
+Shortcuts: `Space` play/pause · `Delete`/`BackSpace` remove track · `Ctrl+O` open files · `Ctrl+E` edit track tags.
 
 ## Building from source
 
 ```sh
-# Rust (apt cargo 1.75 is too old — Symphonia 0.6 needs ≥ 1.85)
+# Rust (apt cargo 1.75 is too old — workspace deps need ≥ 1.89)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 
 # Dev headers (needs sudo)
-sudo apt install -y build-essential pkg-config libgtk-4-dev libasound2-dev libpulse-dev
+sudo apt install -y build-essential pkg-config libgtk-4-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libclang-dev
 
 cargo test --workspace --all-features
 cargo run -p muktosur-app --features gui

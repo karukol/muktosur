@@ -85,29 +85,64 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut paths: Vec<String> = Vec::new();
     let mut out_arg = "null".to_string();
+    let mut volume_db: f64 = 0.0;
+    let mut rg_preamp: f64 = 0.0;
+    let mut rg_mode = ReplayGainMode::Off;
     let mut i = 0;
     while i < args.len() {
-        if matches!(
-            args[i].as_str(),
-            "--out" | "--volume-db" | "--rg" | "--rg-preamp"
-        ) {
-            if args[i] == "--out" {
-                if let Some(v) = args.get(i + 1) {
-                    out_arg = v.clone();
+        let arg = args[i].as_str();
+        match arg {
+            "--out" | "--volume-db" | "--rg" | "--rg-preamp" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("missing value for {arg}");
+                    return ExitCode::from(2);
+                };
+                match arg {
+                    "--out" => out_arg = val.clone(),
+                    "--volume-db" => match val.parse::<f64>() {
+                        Ok(v) if v.is_finite() => volume_db = v.clamp(-60.0, 24.0),
+                        _ => {
+                            eprintln!("invalid --volume-db value: {val}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--rg-preamp" => match val.parse::<f64>() {
+                        Ok(v) if v.is_finite() => rg_preamp = v.clamp(-24.0, 24.0),
+                        _ => {
+                            eprintln!("invalid --rg-preamp value: {val}");
+                            return ExitCode::from(2);
+                        }
+                    },
+                    "--rg" => {
+                        rg_mode = match val.as_str() {
+                            "off" => ReplayGainMode::Off,
+                            "track" => ReplayGainMode::Track,
+                            "album" => ReplayGainMode::Album,
+                            _ => {
+                                eprintln!("invalid --rg mode (expected off|track|album): {val}");
+                                return ExitCode::from(2);
+                            }
+                        };
+                    }
+                    _ => unreachable!(),
                 }
+                i += 2;
             }
-            i += 2;
-        } else if args[i].starts_with("--") {
-            i += 1;
-        } else {
-            paths.push(args[i].clone());
-            i += 1;
+            _ if arg.starts_with("--") => {
+                eprintln!("unknown option: {arg}");
+                return ExitCode::from(2);
+            }
+            _ => {
+                paths.push(args[i].clone());
+                i += 1;
+            }
         }
     }
     if paths.is_empty() {
         eprintln!(
             "usage: player_cli <audio-file> [more-files...] \
-             [--out alsa:<dev>|pipewire:[<target>]|pulse:|raw:<path>|null]"
+             [--out alsa:<dev>|pipewire:[<target>]|pulse:|raw:<path>|null] \
+             [--volume-db <N>] [--rg off|track|album] [--rg-preamp <N>]"
         );
         return ExitCode::from(2);
     }
@@ -139,25 +174,6 @@ fn main() -> ExitCode {
         },
     };
 
-    let volume_db: f64 = args
-        .windows(2)
-        .find(|w| w[0] == "--volume-db")
-        .and_then(|w| w[1].parse().ok())
-        .unwrap_or(0.0);
-    let rg_preamp: f64 = args
-        .windows(2)
-        .find(|w| w[0] == "--rg-preamp")
-        .and_then(|w| w[1].parse().ok())
-        .unwrap_or(0.0);
-    let rg_mode = match args
-        .windows(2)
-        .find(|w| w[0] == "--rg")
-        .map(|w| w[1].as_str())
-    {
-        Some("track") => ReplayGainMode::Track,
-        Some("album") => ReplayGainMode::Album,
-        _ => ReplayGainMode::Off,
-    };
     let config = PlayerConfig {
         volume_db,
         replaygain_mode: rg_mode,

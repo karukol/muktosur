@@ -135,6 +135,11 @@ fn probe_stream(
 }
 
 impl SymphoniaDecoder {
+    fn is_aac(&self) -> bool {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+        self.decoder.codec_params().codec == CODEC_ID_AAC
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let file: Box<dyn MediaSource + Send> = Box::new(File::open(path)?);
         let ext = path.extension().and_then(|e| e.to_str());
@@ -160,7 +165,8 @@ impl SymphoniaDecoder {
         }
         // AAC-in-MP4 priming/padding trim (Symphonia's MP4 demuxer parses
         // `elst` and discards it; `iTunSMPB` is unread — see PLAN.md).
-        if matches!(ext, Some("m4a" | "mp4" | "m4b" | "M4A" | "MP4" | "M4B")) {
+        // Gate on AAC so lossless ALAC/FLAC in `.m4a` are never truncated.
+        if is_mp4_extension(ext) && decoder.is_aac() {
             if let Ok(mut f) = File::open(path) {
                 if let Some(raw) = parse_mp4_trim(&mut f) {
                     let trim = resolve_trim(raw, decoder.info.sample_rate);
@@ -172,8 +178,14 @@ impl SymphoniaDecoder {
     }
 
     fn apply_trim(&mut self, trim: Mp4Trim) {
+        let Some(end_raw) = trim.priming_frames.checked_add(trim.total_frames) else {
+            return;
+        };
+        if trim.total_frames == 0 {
+            return;
+        }
         self.trim_start_frames = trim.priming_frames;
-        self.trim_end_raw = Some(trim.priming_frames + trim.total_frames);
+        self.trim_end_raw = Some(end_raw);
         self.skip_frames = trim.priming_frames;
         self.raw_frames_decoded = 0;
         self.duration_frames = Some(trim.total_frames);
@@ -238,18 +250,22 @@ impl SymphoniaDecoder {
     /// Demuxer Accurate seek may land before the target; the difference is
     /// discarded from decoded packets in `next_chunk`.
     pub fn seek(&mut self, target_frames: u64) -> Result<()> {
-        self.pending.clear();
-        self.eof = false;
         // Caller targets are in trimmed (valid-audio) timeline; the raw
         // stream starts `trim_start_frames` earlier (AAC priming).
-        let raw_target = target_frames + self.trim_start_frames;
+        let raw_target = target_frames
+            .checked_add(self.trim_start_frames)
+            .ok_or("seek target overflow")?;
+        let ts = frames_to_ts(raw_target, self.time_base, self.info.sample_rate)
+            .ok_or("seek timestamp overflow")?;
         let seeked = self.format.seek(
             SeekMode::Accurate,
             SeekTo::Timestamp {
-                ts: Timestamp::from(raw_target as i64),
+                ts,
                 track_id: self.track_id,
             },
         )?;
+        self.pending.clear();
+        self.eof = false;
         self.decoder.reset();
         let actual_frames = ts_to_frames(seeked.actual_ts, self.time_base, self.info.sample_rate);
         self.raw_frames_decoded = actual_frames;
@@ -400,11 +416,16 @@ pub fn read_metadata(path: &Path) -> Result<TrackMetadata> {
     let mut info = probed.info;
     let mut duration_frames = probed.duration_frames;
 
-    if matches!(ext, Some("m4a" | "mp4" | "m4b" | "M4A" | "MP4" | "M4B")) {
-        if let Ok(mut f) = File::open(path) {
-            if let Some(raw) = parse_mp4_trim(&mut f) {
-                let trim = resolve_trim(raw, info.sample_rate);
-                duration_frames = Some(trim.total_frames);
+    {
+        use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+        if is_mp4_extension(ext) && probed.audio_params.codec == CODEC_ID_AAC {
+            if let Ok(mut f) = File::open(path) {
+                if let Some(raw) = parse_mp4_trim(&mut f) {
+                    let trim = resolve_trim(raw, info.sample_rate);
+                    if trim.total_frames > 0 {
+                        duration_frames = Some(trim.total_frames);
+                    }
+                }
             }
         }
     }
@@ -523,19 +544,29 @@ fn apply_tag_update(tag: &mut lofty::tag::Tag, update: &TagUpdate) {
 /// so probers that rely on the extension still work; the rename back is
 /// atomic on the same filesystem).
 fn tag_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "audio".to_string());
-    let tmp_name = format!(".{file_name}.muktosur-tmp-{}-{stamp}", std::process::id());
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let tmp_name = format!(
+        ".{file_name}.muktosur-tmp-{}-{stamp}-{seq}{ext}",
+        std::process::id()
+    );
     match path.parent() {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
     }
 }
 
@@ -579,7 +610,18 @@ pub fn write_metadata(path: &Path, update: &TagUpdate) -> Result<()> {
     let permissions = std::fs::metadata(path)?.permissions();
     let tmp_path = tag_temp_path(path);
     let result = (|| -> Result<()> {
-        std::fs::copy(path, &tmp_path)?;
+        {
+            let mut src = File::open(path)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut dst = opts.open(&tmp_path)?;
+            std::io::copy(&mut src, &mut dst)?;
+        }
         let mut tagged_file = Probe::open(&tmp_path)?.guess_file_type()?.read()?;
         if sets_any_field && tagged_file.primary_tag().is_none() {
             let primary_type = tagged_file.primary_tag_type();
@@ -598,16 +640,18 @@ pub fn write_metadata(path: &Path, update: &TagUpdate) -> Result<()> {
         }
         tagged_file.save_to_path(&tmp_path, WriteOptions::default())?;
 
-        // Durable, atomic replacement of the original.
+        // Durable, atomic replacement of the original (permissions synced before rename).
+        std::fs::set_permissions(&tmp_path, permissions)?;
         let tmp_file = std::fs::OpenOptions::new().write(true).open(&tmp_path)?;
         tmp_file.sync_all()?;
         drop(tmp_file);
-        std::fs::set_permissions(&tmp_path, permissions)?;
         std::fs::rename(&tmp_path, path)?;
-        if let Some(dir) = path.parent() {
-            if let Ok(dir_file) = File::open(dir) {
-                let _ = dir_file.sync_all();
-            }
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(dir_file) = File::open(dir) {
+            let _ = dir_file.sync_all();
         }
         Ok(())
     })();
@@ -671,6 +715,14 @@ enum RawMp4Trim {
     },
 }
 
+fn is_mp4_extension(ext: Option<&str>) -> bool {
+    ext.is_some_and(|e| {
+        e.eq_ignore_ascii_case("m4a")
+            || e.eq_ignore_ascii_case("mp4")
+            || e.eq_ignore_ascii_case("m4b")
+    })
+}
+
 fn resolve_trim(raw: RawMp4Trim, sample_rate: u32) -> Mp4Trim {
     match raw {
         RawMp4Trim::Frames { priming, total } => Mp4Trim {
@@ -687,7 +739,8 @@ fn resolve_trim(raw: RawMp4Trim, sample_rate: u32) -> Mp4Trim {
                 if timescale == 0 || sample_rate == 0 {
                     v
                 } else {
-                    (v as u128 * sample_rate as u128 / timescale as u128) as u64
+                    u64::try_from(v as u128 * sample_rate as u128 / timescale as u128)
+                        .unwrap_or(u64::MAX)
                 }
             };
             Mp4Trim {
@@ -699,10 +752,23 @@ fn resolve_trim(raw: RawMp4Trim, sample_rate: u32) -> Mp4Trim {
 }
 
 #[derive(Default)]
-struct Mp4Scan {
-    movie_timescale: u64,
+struct Mp4TrackScan {
+    handler: Option<[u8; 4]>,
     media_timescale: u64,
     elst: Option<(u64, i64)>,
+}
+
+#[derive(Default)]
+struct Mp4Scan {
+    movie_timescale: u64,
+    /// First `soun` track's `(media_timescale, elst)`.
+    audio_media_timescale: u64,
+    audio_elst: Option<(u64, i64)>,
+    /// Fallback for synthetic/minimal `trak` boxes without an `hdlr` box.
+    untyped_media_timescale: u64,
+    untyped_elst: Option<(u64, i64)>,
+    /// Active `trak` being walked; committed on exit.
+    current_track: Option<Mp4TrackScan>,
     moov_range: Option<(u64, u64)>,
 }
 
@@ -722,13 +788,18 @@ fn parse_mp4_trim<R: Read + Seek>(r: &mut R) -> Option<RawMp4Trim> {
             }
         }
     }
-    if let Some((segment_duration, media_time)) = scan.elst {
-        if scan.movie_timescale > 0 && scan.media_timescale > 0 && media_time >= 0 {
+    let (elst, media_ts) = if scan.audio_elst.is_some() {
+        (scan.audio_elst, scan.audio_media_timescale)
+    } else {
+        (scan.untyped_elst, scan.untyped_media_timescale)
+    };
+    if let Some((segment_duration, media_time)) = elst {
+        if segment_duration > 0 && scan.movie_timescale > 0 && media_ts > 0 && media_time >= 0 {
             return Some(RawMp4Trim::Elst {
                 segment_duration,
                 media_time: media_time as u64,
                 movie_timescale: scan.movie_timescale,
-                media_timescale: scan.media_timescale,
+                media_timescale: media_ts,
             });
         }
     }
@@ -746,7 +817,7 @@ fn walk_boxes<R: Read + Seek>(
         return Ok(());
     }
     let mut pos = start;
-    while pos + 8 <= end {
+    while end.saturating_sub(pos) >= 8 {
         r.seek(SeekFrom::Start(pos))?;
         let mut hdr = [0u8; 8];
         r.read_exact(&mut hdr)?;
@@ -755,13 +826,16 @@ fn walk_boxes<R: Read + Seek>(
         let (size, header): (u64, u64) = match size32 {
             0 => (end - pos, 8),
             1 => {
+                if end.saturating_sub(pos) < 16 {
+                    break;
+                }
                 let mut b = [0u8; 8];
                 r.read_exact(&mut b)?;
                 (u64::from_be_bytes(b), 16)
             }
             s => (s as u64, 8),
         };
-        if size < header || pos + size > end {
+        if size < header || size > end - pos {
             break;
         }
         let payload = pos + header;
@@ -771,11 +845,33 @@ fn walk_boxes<R: Read + Seek>(
                 scan.moov_range = Some((payload, payload_end - payload));
                 walk_boxes(r, payload, payload_end, depth + 1, scan)?;
             }
-            b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" => {
+            b"trak" => {
+                let prev = scan.current_track.replace(Mp4TrackScan::default());
+                walk_boxes(r, payload, payload_end, depth + 1, scan)?;
+                if let Some(tr) = scan.current_track.take() {
+                    match tr.handler {
+                        Some(h) if h == *b"soun" => {
+                            if scan.audio_elst.is_none() {
+                                scan.audio_media_timescale = tr.media_timescale;
+                                scan.audio_elst = tr.elst;
+                            }
+                        }
+                        None => {
+                            if scan.untyped_elst.is_none() {
+                                scan.untyped_media_timescale = tr.media_timescale;
+                                scan.untyped_elst = tr.elst;
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                scan.current_track = prev;
+            }
+            b"mdia" | b"minf" | b"stbl" | b"edts" | b"udta" => {
                 walk_boxes(r, payload, payload_end, depth + 1, scan)?;
             }
             b"meta" => {
-                if payload + 4 <= payload_end {
+                if payload_end.saturating_sub(payload) >= 4 {
                     walk_boxes(r, payload + 4, payload_end, depth + 1, scan)?;
                 }
             }
@@ -784,19 +880,47 @@ fn walk_boxes<R: Read + Seek>(
                     scan.movie_timescale = read_timescale(r, payload, payload_end)?;
                 }
             }
-            b"mdhd" => {
-                if scan.media_timescale == 0 {
-                    scan.media_timescale = read_timescale(r, payload, payload_end)?;
+            b"hdlr" => {
+                if let Some(tr) = scan.current_track.as_mut() {
+                    if tr.handler.is_none() {
+                        tr.handler = read_hdlr_type(r, payload, payload_end)?;
+                    }
                 }
             }
-            b"elst" if scan.elst.is_none() => {
-                scan.elst = read_elst(r, payload, payload_end)?;
+            b"mdhd" => {
+                if let Some(tr) = scan.current_track.as_mut() {
+                    if tr.media_timescale == 0 {
+                        tr.media_timescale = read_timescale(r, payload, payload_end)?;
+                    }
+                }
+            }
+            b"elst" => {
+                if let Some(tr) = scan.current_track.as_mut() {
+                    if tr.elst.is_none() {
+                        tr.elst = read_elst(r, payload, payload_end)?;
+                    }
+                }
             }
             _ => {}
         }
-        pos += size;
+        pos = payload_end;
     }
     Ok(())
+}
+
+fn read_hdlr_type<R: Read + Seek>(
+    r: &mut R,
+    payload: u64,
+    end: u64,
+) -> std::io::Result<Option<[u8; 4]>> {
+    // FullBox: version(1)+flags(3)+pre_defined(4)+handler_type(4) = 12 bytes
+    if end.saturating_sub(payload) < 12 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; 12];
+    r.seek(SeekFrom::Start(payload))?;
+    r.read_exact(&mut buf)?;
+    Ok(Some([buf[8], buf[9], buf[10], buf[11]]))
 }
 
 fn read_timescale<R: Read + Seek>(r: &mut R, payload: u64, end: u64) -> std::io::Result<u64> {
@@ -819,23 +943,32 @@ fn read_elst<R: Read + Seek>(
     payload: u64,
     end: u64,
 ) -> std::io::Result<Option<(u64, i64)>> {
-    if end - payload < 8 {
+    if end.saturating_sub(payload) < 8 {
         return Ok(None);
     }
     let mut hdr = [0u8; 8];
     r.seek(SeekFrom::Start(payload))?;
     r.read_exact(&mut hdr)?;
     let version = hdr[0];
+    if version > 1 {
+        return Ok(None);
+    }
     let count = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as u64;
     let entry_size: u64 = if version == 1 { 20 } else { 12 };
     for i in 0..count {
-        let off = payload + 8 + i * entry_size;
-        if off + entry_size > end {
+        let Some(entry_off) = i.checked_mul(entry_size) else {
+            break;
+        };
+        let Some(off) = payload.checked_add(8).and_then(|b| b.checked_add(entry_off)) else {
+            break;
+        };
+        if entry_size > end.saturating_sub(off) {
             break;
         }
-        let mut e = vec![0u8; entry_size as usize];
+        let mut e = [0u8; 20];
+        let slice = &mut e[..entry_size as usize];
         r.seek(SeekFrom::Start(off))?;
-        r.read_exact(&mut e)?;
+        r.read_exact(slice)?;
         let (seg, media) = if version == 1 {
             (
                 u64::from_be_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]),
@@ -854,53 +987,121 @@ fn read_elst<R: Read + Seek>(
     Ok(None)
 }
 
+/// Locate an authentic iTunes `----` freeform atom (`name` == `iTunSMPB`)
+/// inside `moov` payload bytes and parse its `data` payload strictly.
 fn find_itunsmpb(bytes: &[u8]) -> Option<(u64, u64)> {
-    let needle: &[u8] = b"iTunSMPB";
-    let mut from = 0usize;
-    while from + needle.len() <= bytes.len() {
-        let rel = bytes[from..]
-            .windows(needle.len())
-            .position(|w| w == needle)?;
-        let start = from + rel + needle.len();
-        let tokens = hex_tokens(&bytes[start..]);
-        if tokens.len() >= 4 {
-            let parse = |t: &str| u64::from_str_radix(t, 16).ok();
-            if let (Some(_), Some(priming), Some(_), Some(total)) = (
-                parse(&tokens[0]),
-                parse(&tokens[1]),
-                parse(&tokens[2]),
-                parse(&tokens[3]),
-            ) {
-                if priming < 1_000_000 && total > 0 && total < 1_000_000_000_000 {
-                    return Some((priming, total));
+    find_itunsmpb_in(bytes, 0)
+}
+
+fn find_itunsmpb_in(bytes: &[u8], depth: u32) -> Option<(u64, u64)> {
+    if depth > 8 {
+        return None;
+    }
+    let mut pos = 0usize;
+    while bytes.len().saturating_sub(pos) >= 8 {
+        let size32 = u32::from_be_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+        ]);
+        let typ = [bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]];
+        let (size, header): (usize, usize) = match size32 {
+            0 => (bytes.len() - pos, 8),
+            1 => {
+                if bytes.len().saturating_sub(pos) < 16 {
+                    break;
+                }
+                let s = u64::from_be_bytes([
+                    bytes[pos + 8],
+                    bytes[pos + 9],
+                    bytes[pos + 10],
+                    bytes[pos + 11],
+                    bytes[pos + 12],
+                    bytes[pos + 13],
+                    bytes[pos + 14],
+                    bytes[pos + 15],
+                ]);
+                (usize::try_from(s).ok()?, 16)
+            }
+            s => (s as usize, 8),
+        };
+        if size < header || size > bytes.len() - pos {
+            break;
+        }
+        let payload = &bytes[pos + header..pos + size];
+        match &typ {
+            b"----" => {
+                if let Some(res) = parse_freeform_itunsmpb(payload) {
+                    return Some(res);
                 }
             }
+            b"udta" | b"ilst" => {
+                if let Some(res) = find_itunsmpb_in(payload, depth + 1) {
+                    return Some(res);
+                }
+            }
+            b"meta" if payload.len() >= 4 => {
+                if let Some(res) = find_itunsmpb_in(&payload[4..], depth + 1) {
+                    return Some(res);
+                }
+            }
+            _ => {}
         }
-        from = start;
+        pos += size;
     }
     None
 }
 
-fn hex_tokens(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for &b in bytes {
-        if b.is_ascii_hexdigit() {
-            cur.push(b as char);
-        } else {
-            if cur.len() >= 8 {
-                out.push(std::mem::take(&mut cur));
-                if out.len() >= 4 {
-                    break;
+fn parse_freeform_itunsmpb(payload: &[u8]) -> Option<(u64, u64)> {
+    let mut name_ok = false;
+    let mut data_val: Option<&[u8]> = None;
+    let mut pos = 0usize;
+    while payload.len().saturating_sub(pos) >= 8 {
+        let size = u32::from_be_bytes([
+            payload[pos],
+            payload[pos + 1],
+            payload[pos + 2],
+            payload[pos + 3],
+        ]) as usize;
+        let typ = [
+            payload[pos + 4],
+            payload[pos + 5],
+            payload[pos + 6],
+            payload[pos + 7],
+        ];
+        if size < 8 || size > payload.len() - pos {
+            break;
+        }
+        let body = &payload[pos + 8..pos + size];
+        match &typ {
+            b"name" if body.len() >= 4 => {
+                if &body[4..] == b"iTunSMPB" {
+                    name_ok = true;
                 }
             }
-            cur.clear();
+            b"data" if body.len() >= 8 => {
+                data_val = Some(&body[8..]);
+            }
+            _ => {}
         }
+        pos += size;
     }
-    if cur.len() >= 8 && out.len() < 4 {
-        out.push(cur);
+    if !name_ok {
+        return None;
     }
-    out
+    let text = std::str::from_utf8(data_val?).ok()?;
+    let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
+    if tokens.len() < 4 || tokens[0] != "00000000" {
+        return None;
+    }
+    let priming = u64::from_str_radix(tokens[1], 16).ok()?;
+    let total = u64::from_str_radix(tokens[3], 16).ok()?;
+    if priming < 1_000_000 && total > 0 && total < 1_000_000_000_000 {
+        Some((priming, total))
+    } else {
+        None
+    }
 }
 
 /// Extract ReplayGain track/album gain + peak from container tags
@@ -915,9 +1116,10 @@ fn read_replaygain_tags(metadata: &Metadata) -> (Option<f64>, Option<f64>, Optio
                     .to_ascii_lowercase()
                     .trim_end_matches("db")
                     .trim()
-                    .parse()
-                    .ok(),
-                MetaValue::Float(f) => Some(*f),
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite()),
+                MetaValue::Float(f) if f.is_finite() => Some(*f),
                 MetaValue::UnsignedInt(u) => Some(*u as f64),
                 MetaValue::SignedInt(i) => Some(*i as f64),
                 _ => None,
@@ -926,7 +1128,7 @@ fn read_replaygain_tags(metadata: &Metadata) -> (Option<f64>, Option<f64>, Optio
                 "replaygain_track_gain" => track = value,
                 "replaygain_album_gain" => album = value,
                 "replaygain_track_peak" | "replaygain_album_peak" if peak.is_none() => {
-                    peak = value;
+                    peak = value.filter(|&p| p > 0.0);
                 }
                 _ => {}
             }
@@ -998,6 +1200,19 @@ fn ts_to_frames(ts: Timestamp, time_base: TimeBase, sample_rate: u32) -> u64 {
     u64::try_from(frames).unwrap_or(0)
 }
 
+/// Convert sample frames to a timestamp in `time_base` units.
+/// ts = frames × denom / (numer × sample_rate).
+fn frames_to_ts(frames: u64, time_base: TimeBase, sample_rate: u32) -> Option<Timestamp> {
+    if sample_rate == 0 {
+        return i64::try_from(frames).ok().map(Timestamp::from);
+    }
+    let denom = i128::from(time_base.denom.get());
+    let numer = i128::from(time_base.numer.get());
+    let sr = i128::from(sample_rate);
+    let ts = i128::from(frames).checked_mul(denom)? / numer.checked_mul(sr)?;
+    i64::try_from(ts).ok().map(Timestamp::from)
+}
+
 /// Tags parsed from an ID3v2 header, with an ID3v1 trailer fallback.
 /// Symphonia's MP3 demuxer produces no metadata revisions at all, so
 /// MP3 display tags, ReplayGain (TXXX) and APIC covers come from here.
@@ -1031,12 +1246,14 @@ fn id3_decode_text(encoding: u8, bytes: &[u8]) -> String {
                 _ => (false, bytes),
             };
             let units: Vec<u16> = rest
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     if le {
-                        u16::from_le_bytes([c[0], c[1]])
+                        u16::from_le_bytes(*c)
                     } else {
-                        u16::from_be_bytes([c[0], c[1]])
+                        u16::from_be_bytes(*c)
                     }
                 })
                 .collect();
@@ -1044,8 +1261,10 @@ fn id3_decode_text(encoding: u8, bytes: &[u8]) -> String {
         }
         2 => {
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             String::from_utf16_lossy(&units)
         }
@@ -1064,8 +1283,9 @@ fn parse_id3_number(s: &str) -> Option<f64> {
         .to_ascii_lowercase()
         .trim_end_matches("db")
         .trim()
-        .parse()
+        .parse::<f64>()
         .ok()
+        .filter(|v| v.is_finite())
 }
 
 fn id3_deunsync(data: &[u8]) -> Vec<u8> {
@@ -1137,14 +1357,31 @@ fn apply_id3_frame(id: &str, payload: &[u8], tags: &mut Id3Tags) {
         }
         "TALB" | "TAL" if tags.album.is_none() => tags.album = id3_clean_text(&text(payload)),
         "TXXX" => {
-            let s = text(payload);
-            if let Some((desc, value)) = s.split_once('\0') {
-                let value = value.split('\0').next().unwrap_or("");
+            // Split raw bytes BEFORE decoding so UTF-16 frames with per-field BOMs
+            // don't leave a leading U+FEFF on the value (breaking ReplayGain parse).
+            let enc = payload[0];
+            let body = &payload[1..];
+            let split = match enc {
+                1 | 2 => body
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|pair| *pair == [0, 0])
+                    .map(|i| (&body[..i * 2], &body[i * 2 + 2..])),
+                _ => body
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|i| (&body[..i], &body[i + 1..])),
+            };
+            if let Some((desc_raw, val_raw)) = split {
+                let desc = id3_decode_text(enc, desc_raw);
+                let val_full = id3_decode_text(enc, val_raw);
+                let value = val_full.split('\0').next().unwrap_or("");
                 match desc.trim().to_ascii_lowercase().as_str() {
                     "replaygain_track_gain" => tags.rg_track_db = parse_id3_number(value),
                     "replaygain_album_gain" => tags.rg_album_db = parse_id3_number(value),
                     "replaygain_track_peak" | "replaygain_album_peak" if tags.rg_peak.is_none() => {
-                        tags.rg_peak = parse_id3_number(value)
+                        tags.rg_peak = parse_id3_number(value).filter(|&p| p > 0.0)
                     }
                     _ => {}
                 }
@@ -1198,16 +1435,32 @@ fn parse_id3_frames(version: u8, body: &[u8], tags: &mut Id3Tags) {
             break;
         }
         let end = start.saturating_add(size).min(body.len());
-        let mut frame_start = start;
-        if version >= 4 && (frame_flags2 & 0x01) != 0 && frame_start + 4 <= end {
-            // Data Length Indicator precedes the frame payload.
-            frame_start += 4;
-        }
-        if version >= 4 && (frame_flags2 & 0x02) != 0 {
-            let deunsynced = id3_deunsync(&body[frame_start..end]);
-            apply_id3_frame(&id, &deunsynced, tags);
+        // Skip compressed or encrypted frames (unhandled; would feed garbage).
+        let skip = if version >= 4 {
+            (frame_flags2 & 0x0C) != 0
+        } else if version == 3 {
+            (body[pos + 9] & 0xC0) != 0
         } else {
-            apply_id3_frame(&id, &body[frame_start..end], tags);
+            false
+        };
+        if !skip {
+            let mut frame_start = start;
+            if version >= 4 {
+                if (frame_flags2 & 0x40) != 0 && frame_start < end {
+                    // Grouping identity byte precedes payload.
+                    frame_start += 1;
+                }
+                if (frame_flags2 & 0x01) != 0 && frame_start + 4 <= end {
+                    // Data Length Indicator precedes the frame payload.
+                    frame_start += 4;
+                }
+            }
+            if version >= 4 && (frame_flags2 & 0x02) != 0 {
+                let deunsynced = id3_deunsync(&body[frame_start..end]);
+                apply_id3_frame(&id, &deunsynced, tags);
+            } else {
+                apply_id3_frame(&id, &body[frame_start..end], tags);
+            }
         }
         pos = start.saturating_add(size);
         if pos > body.len() {
@@ -1231,7 +1484,9 @@ fn parse_id3<R: Read + Seek>(reader: &mut R) -> Id3Tags {
                 {
                     let mut body = vec![0u8; tag_size];
                     if reader.read_exact(&mut body).is_ok() {
-                        if flags & 0x80 != 0 {
+                        // In ID3v2.4, tag flag 0x80 signals per-frame unsync (handled in
+                        // parse_id3_frames); only deunsync the whole body for v2.2/v2.3.
+                        if version < 4 && (flags & 0x80) != 0 {
                             body = id3_deunsync(&body);
                         }
                         let mut pos = 0usize;
@@ -1797,5 +2052,131 @@ mod tests {
         let art = read_cover_art(&flac).unwrap().expect("cover art preserved");
         assert!(!art.data.is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_id3_number_rejects_non_finite() {
+        assert_eq!(parse_id3_number("NaN"), None);
+        assert_eq!(parse_id3_number("NaN dB"), None);
+        assert_eq!(parse_id3_number("inf"), None);
+        assert_eq!(parse_id3_number("-inf dB"), None);
+        assert_eq!(parse_id3_number("infinity"), None);
+        assert_eq!(parse_id3_number("-3.5 dB"), Some(-3.5));
+        assert_eq!(parse_id3_number("0.987"), Some(0.987));
+    }
+
+    #[test]
+    fn frames_to_ts_converts_non_sample_rate_time_base() {
+        // HE-AAC style: 24 kHz mdhd timescale with 48 kHz decoded output.
+        let tb = TimeBase::try_from_recip(24_000).unwrap();
+        let ts = frames_to_ts(48_000, tb, 48_000).unwrap();
+        assert_eq!(ts.get(), 24_000);
+        assert_eq!(ts_to_frames(ts, tb, 48_000), 48_000);
+
+        // Remuxed MP4 with 1000 Hz timescale.
+        let tb_ms = TimeBase::try_from_recip(1_000).unwrap();
+        assert_eq!(frames_to_ts(96_000, tb_ms, 48_000).unwrap().get(), 2_000);
+    }
+
+    #[test]
+    fn mp4_walk_boxes_handles_malformed_64bit_size_without_overflow() {
+        let mut bytes = Vec::new();
+        // Box with size32 == 1 and largesize == u64::MAX
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(b"moov");
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        let mut cur = std::io::Cursor::new(bytes);
+        assert!(parse_mp4_trim(&mut cur).is_none());
+    }
+
+    #[test]
+    fn mp4_walk_boxes_prefers_soun_track_over_preceding_vide_track() {
+        fn box_wrap(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(typ);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn fullbox_timescale(version: u8, timescale: u32) -> Vec<u8> {
+            let mut b = vec![0u8; if version == 1 { 24 } else { 16 }];
+            b[0] = version;
+            let off = if version == 1 { 20 } else { 12 };
+            b[off..off + 4].copy_from_slice(&timescale.to_be_bytes());
+            b
+        }
+        fn hdlr(typ: &[u8; 4]) -> Vec<u8> {
+            let mut b = vec![0u8; 12];
+            b[8..12].copy_from_slice(typ);
+            b
+        }
+        fn elst(seg: u32, media: i32) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+            b.extend_from_slice(&1u32.to_be_bytes()); // count
+            b.extend_from_slice(&seg.to_be_bytes());
+            b.extend_from_slice(&media.to_be_bytes());
+            b.extend_from_slice(&1u16.to_be_bytes()); // media_rate
+            b.extend_from_slice(&0u16.to_be_bytes());
+            b
+        }
+        let vide_trak = [
+            box_wrap(b"hdlr", &hdlr(b"vide")),
+            box_wrap(b"mdhd", &fullbox_timescale(0, 90_000)),
+            box_wrap(b"edts", &box_wrap(b"elst", &elst(500, 3_000))),
+        ]
+        .concat();
+        let soun_trak = [
+            box_wrap(b"hdlr", &hdlr(b"soun")),
+            box_wrap(b"mdhd", &fullbox_timescale(0, 48_000)),
+            box_wrap(b"edts", &box_wrap(b"elst", &elst(1_000, 1_024))),
+        ]
+        .concat();
+        let moov = [
+            box_wrap(b"mvhd", &fullbox_timescale(0, 1_000)),
+            box_wrap(b"trak", &vide_trak),
+            box_wrap(b"trak", &soun_trak),
+        ]
+        .concat();
+        let file = box_wrap(b"moov", &moov);
+        let mut cur = std::io::Cursor::new(file);
+        assert_eq!(
+            parse_mp4_trim(&mut cur),
+            Some(RawMp4Trim::Elst {
+                segment_duration: 1_000,
+                media_time: 1_024,
+                movie_timescale: 1_000,
+                media_timescale: 48_000,
+            })
+        );
+    }
+
+    #[test]
+    fn find_itunsmpb_requires_freeform_atom_and_zero_header() {
+        // Fake text containing iTunSMPB + 4 hex runs outside a ---- atom must fail.
+        let fake = b"comment: iTunSMPB 00000000 00000840 000001c0 0000000000010000";
+        assert_eq!(find_itunsmpb(fake), None);
+
+        fn box_wrap(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(typ);
+            out.extend_from_slice(payload);
+            out
+        }
+        let name = box_wrap(b"name", &[b"\0\0\0\0".as_slice(), b"iTunSMPB"].concat());
+        let data = box_wrap(
+            b"data",
+            &[
+                &[0u8; 8][..],
+                b" 00000000 00000840 000001C0 0000000000010000 00000000",
+            ]
+            .concat(),
+        );
+        let freeform = box_wrap(b"----", &[name, data].concat());
+        let ilst = box_wrap(b"ilst", &freeform);
+        let meta = box_wrap(b"meta", &[&[0u8; 4][..], &ilst].concat());
+        let udta = box_wrap(b"udta", &meta);
+        assert_eq!(find_itunsmpb(&udta), Some((0x840, 0x10000)));
     }
 }

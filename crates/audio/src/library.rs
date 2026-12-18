@@ -60,6 +60,7 @@ pub mod cue {
     }
 
     pub fn parse_cue(text: &str) -> Result<CueSheet, String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut sheet = CueSheet::default();
         let mut in_track = false;
         let mut last_has_index01 = false;
@@ -93,6 +94,9 @@ pub mod cue {
                                 carried_track = Some(pending);
                             }
                         }
+                    } else if sheet.files.last().is_some_and(|f| f.tracks.is_empty()) {
+                        // Do not leak a carried track across an intervening empty FILE.
+                        carried_track = None;
                     }
                     let rest = line[cmd_end..].trim();
                     let name = if let Some(after) = rest.strip_prefix('"') {
@@ -204,6 +208,22 @@ pub mod cue {
             }
         }
 
+        // Drop any trailing track that only had INDEX 00 (no INDEX 01),
+        // converting its pregap to trailing_pregap_cd_frames so it never
+        // turns into a bogus track starting at 00:00:00.
+        if !last_has_index01 {
+            if let Some(last_file) = sheet.files.last_mut() {
+                if last_file
+                    .tracks
+                    .last()
+                    .is_some_and(|t| t.pregap_cd_frames.is_some())
+                {
+                    if let Some(pending) = last_file.tracks.pop() {
+                        last_file.trailing_pregap_cd_frames = pending.pregap_cd_frames;
+                    }
+                }
+            }
+        }
         // A pregap after the track start is invalid; drop it rather than
         // overlapping the previous track into this one.
         for file in &mut sheet.files {
@@ -254,25 +274,31 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn entry_path(line: &str, base_dir: &Path) -> PathBuf {
+fn entry_path(line: &str, base_dir: &Path) -> Option<PathBuf> {
     if let Some(rest) = line.strip_prefix("file://") {
         let no_host = if rest.starts_with('/') {
             rest
         } else {
-            rest.split_once('/').map(|x| x.1).unwrap_or(rest)
+            let idx = rest.find('/')?;
+            let host = &rest[..idx];
+            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+                return None;
+            }
+            &rest[idx..]
         };
-        PathBuf::from(percent_decode(no_host))
+        Some(PathBuf::from(percent_decode(no_host)))
     } else {
         let p = Path::new(line);
         if p.is_absolute() {
-            p.to_path_buf()
+            Some(p.to_path_buf())
         } else {
-            base_dir.join(p)
+            Some(base_dir.join(p))
         }
     }
 }
 
 pub fn parse_m3u8(text: &str, base_dir: &Path) -> Vec<M3uEntry> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = Vec::new();
     let mut pending_title: Option<String> = None;
     for raw in text.lines() {
@@ -288,10 +314,14 @@ pub fn parse_m3u8(text: &str, base_dir: &Path) -> Vec<M3uEntry> {
             }
             continue;
         }
-        out.push(M3uEntry {
-            path: entry_path(line, base_dir),
-            title: pending_title.take(),
-        });
+        if let Some(path) = entry_path(line, base_dir) {
+            out.push(M3uEntry {
+                path,
+                title: pending_title.take(),
+            });
+        } else {
+            pending_title = None;
+        }
     }
     out
 }
@@ -299,14 +329,18 @@ pub fn parse_m3u8(text: &str, base_dir: &Path) -> Vec<M3uEntry> {
 /// Serialize entries as `#EXTM3U` with `#EXTINF:-1,<artist> - <title>`
 /// (or just the title when no artist) followed by the path per entry.
 pub fn write_m3u8(entries: &[(PathBuf, String, String)]) -> String {
+    let clean = |s: &str| s.replace(['\r', '\n'], " ");
     let mut out = String::from("#EXTM3U\n");
     for (path, artist, title) in entries {
+        let artist = clean(artist);
+        let title = clean(title);
         let label = if artist.is_empty() {
-            title.clone()
+            title
         } else {
             format!("{artist} - {title}")
         };
-        out.push_str(&format!("#EXTINF:-1,{label}\n{}\n", path.display()));
+        let path_str = clean(&path.display().to_string());
+        out.push_str(&format!("#EXTINF:-1,{label}\n{path_str}\n"));
     }
     out
 }
@@ -429,5 +463,29 @@ FILE "02 - Track Two.flac" WAVE
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, PathBuf::from("/music/%é song.mp3"));
         assert_eq!(entries[1].path, PathBuf::from("/music/100%€_track.flac"));
+    }
+
+    #[test]
+    fn m3u8_handles_bom_localhost_and_newlines() {
+        let bom_m3u = "\u{feff}#EXTM3U\nfile://localhost/music/a.flac\nfile://server/share/b.mp3\n";
+        let entries = parse_m3u8(bom_m3u, Path::new("/fallback"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, PathBuf::from("/music/a.flac"));
+
+        let out = write_m3u8(&[(
+            PathBuf::from("/music/track.flac"),
+            "Art\nist".to_string(),
+            "Ti\rtle".to_string(),
+        )]);
+        assert_eq!(out.lines().count(), 3);
+    }
+
+    #[test]
+    fn cue_handles_bom_and_trailing_index00_only() {
+        let cue = "\u{feff}FILE \"disc.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 00 01:00:00\n";
+        let sheet = cue::parse_cue(cue).unwrap();
+        assert_eq!(sheet.files.len(), 1);
+        assert_eq!(sheet.files[0].tracks.len(), 1);
+        assert_eq!(sheet.files[0].trailing_pregap_cd_frames, Some(60 * 75));
     }
 }
